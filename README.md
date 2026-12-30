@@ -11,8 +11,12 @@ into a session.
 
 ```sh
 go build -o khodam ./cmd/khodam
-./khodam -listen 127.0.0.1:7070 -uploads /path/to/existing/dir
+./khodam -listen 127.0.0.1:7070 -workspace ~/workspace -uploads /path/to/existing/dir
 ```
+
+`-workspace` is required: the directory under which the repositories live.
+Workers are started only in git repositories below it and are named
+`<repository folder>:<task>`.
 
 `-uploads` is required: an existing directory outside any repository. Images
 dropped on or pasted into the page are stored there and their path is typed

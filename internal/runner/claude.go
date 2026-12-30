@@ -3,11 +3,15 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 // Session is one entry of `claude agents --json`.
@@ -27,15 +31,37 @@ type Session struct {
 // Claude wraps the claude executable.
 type Claude struct {
 	Bin string
+	// Workspace is the directory under which every repository lives. Workers
+	// are only started in git repositories below it.
+	Workspace string
 }
 
-var idPattern = regexp.MustCompile(`^[0-9a-f]{8}$`)
+var (
+	idPattern      = regexp.MustCompile(`^[0-9a-f]{8}$`)
+	taskPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	startedPattern = regexp.MustCompile(`backgrounded · ([0-9a-f]{8}) · `)
+)
 
-// List returns the active sessions, interactive and background.
+// run executes claude and returns its standard output. On failure the error
+// carries what claude printed, since that text says what to do.
+func (c Claude) run(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		said := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
+		return nil, fmt.Errorf("claude %s: %w: %s", args[0], err, said)
+	}
+	return stdout.Bytes(), nil
+}
+
+// List returns every session the runner knows: interactive ones, running
+// background ones, and background ones that have finished or been stopped.
 func (c Claude) List(ctx context.Context) ([]Session, error) {
-	out, err := exec.CommandContext(ctx, c.Bin, "agents", "--json").Output()
+	out, err := c.run(ctx, "", "agents", "--json", "--all")
 	if err != nil {
-		return nil, fmt.Errorf("claude agents --json: %w", err)
+		return nil, err
 	}
 	var sessions []Session
 	if err := json.Unmarshal(out, &sessions); err != nil {
@@ -61,4 +87,75 @@ func (c Claude) AttachCommand(ctx context.Context, id string) (*exec.Cmd, error)
 		}
 	}
 	return nil, fmt.Errorf("no background session with id %q", id)
+}
+
+// Repos returns the git repositories under the workspace, as paths relative
+// to it, down to two levels.
+func (c Claude) Repos() ([]string, error) {
+	var repos []string
+	for _, pattern := range []string{"*/.git", "*/*/.git"} {
+		matches, err := filepath.Glob(filepath.Join(c.Workspace, pattern))
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range matches {
+			rel, err := filepath.Rel(c.Workspace, filepath.Dir(m))
+			if err != nil {
+				return nil, err
+			}
+			repos = append(repos, rel)
+		}
+	}
+	return repos, nil
+}
+
+// Start begins a background session in a repository. The worker is named
+// "<repository folder>:<task>". It returns the new session's short id.
+func (c Claude) Start(ctx context.Context, repo, task, instruction string) (string, error) {
+	if !taskPattern.MatchString(task) {
+		return "", fmt.Errorf("invalid task %q: lowercase letters, digits and hyphens only", task)
+	}
+	if strings.TrimSpace(instruction) == "" {
+		return "", fmt.Errorf("an instruction is required to start a worker")
+	}
+	if strings.HasPrefix(strings.TrimSpace(instruction), "-") {
+		return "", fmt.Errorf("an instruction must not start with a hyphen: claude would read it as an option")
+	}
+	dir := filepath.Join(c.Workspace, repo)
+	rel, err := filepath.Rel(c.Workspace, dir)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("repository %q is not under the workspace", repo)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return "", fmt.Errorf("%q is not a git repository: %w", dir, err)
+	}
+	name := filepath.Base(dir) + ":" + task
+	sessions, err := c.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, s := range sessions {
+		if s.Name == name && s.State != "stopped" && s.State != "failed" && (s.State != "done" || s.Status != "") {
+			return "", fmt.Errorf("a worker named %q is already running (%s)", name, s.ID)
+		}
+	}
+	out, err := c.run(ctx, dir, "--bg", "--name", name, instruction)
+	if err != nil {
+		return "", err
+	}
+	m := startedPattern.FindSubmatch(out)
+	if m == nil {
+		return "", fmt.Errorf("claude --bg did not report a session id: %s", strings.TrimSpace(string(out)))
+	}
+	return string(m[1]), nil
+}
+
+// Stop ends a background session's process. Its conversation is kept and
+// attaching to it again resumes it.
+func (c Claude) Stop(ctx context.Context, id string) error {
+	if !idPattern.MatchString(id) {
+		return fmt.Errorf("invalid session id %q", id)
+	}
+	_, err := c.run(ctx, "", "stop", id)
+	return err
 }

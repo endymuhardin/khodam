@@ -2,6 +2,7 @@
 
 const listEl = document.getElementById("list");
 const statusEl = document.getElementById("status");
+const stopEl = document.getElementById("stop");
 const dark = window.matchMedia("(prefers-color-scheme: dark)");
 
 const themes = {
@@ -127,10 +128,15 @@ function group(title, sessions) {
 function render(sessions) {
   listEl.replaceChildren();
   const bg = sessions.filter((s) => s.kind === "background");
+  // A session whose process has ended carries no status.
+  const ended = (s) => s.state === "stopped" || s.state === "failed" || !s.status;
   group("NEEDS YOU", bg.filter((s) => s.state === "blocked"));
   group("WORKING", bg.filter((s) => s.state === "working"));
-  group("OTHER", bg.filter((s) => s.state !== "blocked" && s.state !== "working"));
+  group("IDLE", bg.filter((s) => s.state === "done" && !ended(s)));
+  group("STOPPED", bg.filter(ended));
   group("UNTRACKED", sessions.filter((s) => s.kind !== "background"));
+  const current = bg.find((s) => s.id === selectedId);
+  stopEl.hidden = !current || ended(current);
   const need = bg.filter((s) => s.state === "blocked").length;
   document.title = (need ? "(" + need + ") " : "") + "Khodam";
 }
@@ -149,5 +155,59 @@ async function refresh() {
   }
 }
 
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+stopEl.onclick = async () => {
+  const s = lastSessions.find((x) => x.id === selectedId);
+  if (!s || !window.confirm("Stop " + s.name + "? Its conversation is kept and attaching again resumes it.")) return;
+  try {
+    await post("/api/workers/" + encodeURIComponent(s.id) + "/stop");
+    setStatus("Stopped " + s.name);
+    await refresh();
+  } catch (err) {
+    setStatus("Not stopped: " + err.message, true);
+  }
+};
+
+const newForm = document.getElementById("new");
+const newError = document.getElementById("newError");
+newForm.onsubmit = async (e) => {
+  e.preventDefault();
+  newError.textContent = "";
+  try {
+    const { id } = await post("/api/workers", {
+      repo: document.getElementById("newRepo").value.trim(),
+      task: document.getElementById("newTask").value.trim(),
+      instruction: document.getElementById("newInstruction").value,
+    });
+    newForm.reset();
+    await refresh();
+    const started = lastSessions.find((s) => s.id === id);
+    if (started) attach(started);
+  } catch (err) {
+    newError.textContent = err.message;
+  }
+};
+
+async function loadRepos() {
+  const res = await fetch("/api/repos");
+  if (!res.ok) { newError.textContent = "Cannot list repositories: " + (await res.text()); return; }
+  const list = document.getElementById("repos");
+  for (const repo of await res.json()) {
+    const o = document.createElement("option");
+    o.value = repo;
+    list.appendChild(o);
+  }
+}
+
+loadRepos();
 refresh();
 setInterval(refresh, 3000);

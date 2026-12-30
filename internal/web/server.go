@@ -52,6 +52,9 @@ func (s Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /api/sessions", s.sessions)
 	mux.HandleFunc("GET /ws/attach", s.attach)
 	mux.HandleFunc("POST /api/uploads", s.upload)
+	mux.HandleFunc("GET /api/repos", s.repos)
+	mux.HandleFunc("POST /api/workers", s.startWorker)
+	mux.HandleFunc("POST /api/workers/{id}/stop", s.stopWorker)
 	return mux, nil
 }
 
@@ -62,18 +65,79 @@ func (s Server) sessions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(sessions); err != nil {
-		slog.Error("write sessions", "error", err)
+	writeJSON(w, sessions)
+}
+
+// sameOrigin refuses a state-changing request that does not come from the
+// page this server serves.
+func sameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Origin") == "http://"+r.Host {
+		return true
 	}
+	slog.Error("request refused: foreign origin", "path", r.URL.Path, "origin", r.Header.Get("Origin"))
+	http.Error(w, "foreign origin", http.StatusForbidden)
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Error("write response", "error", err)
+	}
+}
+
+func (s Server) repos(w http.ResponseWriter, r *http.Request) {
+	repos, err := s.Claude.Repos()
+	if err != nil {
+		slog.Error("list repositories", "error", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, repos)
+}
+
+func (s Server) startWorker(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	var req struct {
+		Repo        string `json:"repo"`
+		Task        string `json:"task"`
+		Instruction string `json:"instruction"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		slog.Error("bad start request", "error", err)
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, err := s.Claude.Start(r.Context(), req.Repo, req.Task, req.Instruction)
+	if err != nil {
+		slog.Error("start worker", "repo", req.Repo, "task", req.Task, "error", err)
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	slog.Info("started worker", "repo", req.Repo, "task", req.Task, "id", id)
+	writeJSON(w, map[string]string{"id": id})
+}
+
+func (s Server) stopWorker(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.Claude.Stop(r.Context(), id); err != nil {
+		slog.Error("stop worker", "id", id, "error", err)
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	slog.Info("stopped worker", "id", id)
+	writeJSON(w, map[string]string{"id": id})
 }
 
 // upload stores one image and answers with its absolute path, which the page
 // then types into the session, as dragging a file into a terminal does.
 func (s Server) upload(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Origin") != "http://"+r.Host {
-		slog.Error("upload refused: foreign origin", "origin", r.Header.Get("Origin"))
-		http.Error(w, "foreign origin", http.StatusForbidden)
+	if !sameOrigin(w, r) {
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUpload))
