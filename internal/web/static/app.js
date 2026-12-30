@@ -94,9 +94,10 @@ function attach(session) {
     } else if (ended(now)) {
       select(now);
     } else if (e.reason === "detached") {
-      // The session was left from inside (/exit or the left arrow). It runs on.
+      // Exiting from inside should have ended the session; the server could
+      // not stop it.
       term.reset();
-      setStatus(session.name + "  ·  left, still running. To end it use Stop, or /stop inside it.");
+      setStatus(session.name + " was exited but could not be stopped and is still running. See the server log.", true);
     } else {
       setStatus("Connection to " + session.name + " closed" + (e.reason ? ": " + e.reason : "") + ". The session is still running; use Reconnect.", true);
     }

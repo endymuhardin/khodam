@@ -253,7 +253,18 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 				// A title sequence may be split across two reads.
 				scan := append(tail, buf[:n]...)
 				if showsSessionBrowser(scan) {
-					closeWith("detached")
+					// Leaving a session from inside ends it, as /exit does
+					// in a plain terminal. To leave one running, select
+					// another session in the page instead.
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					err := s.Claude.Stop(stopCtx, id)
+					stopCancel()
+					if err != nil {
+						slog.Error("stop session after exit", "id", id, "error", err)
+						closeWith("detached")
+						return
+					}
+					closeWith("session ended")
 					return
 				}
 				tail = append(tail[:0], scan[max(0, len(scan)-256):]...)
