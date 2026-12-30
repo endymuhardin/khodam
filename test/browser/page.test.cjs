@@ -1,0 +1,379 @@
+// Browser tests of the page against the built server and the stand-in for
+// the claude executable. Run with test/browser/run.sh.
+"use strict";
+
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const net = require("node:net");
+const { chromium } = require("playwright");
+
+const repoRoot = path.resolve(__dirname, "..", "..");
+let binDir;
+let browser;
+
+before(async () => {
+  binDir = fs.mkdtempSync(path.join(os.tmpdir(), "khodam-bin"));
+  execFileSync("go", ["build", "-o", path.join(binDir, "khodam"), "./cmd/khodam"], { cwd: repoRoot });
+  execFileSync("go", ["build", "-o", path.join(binDir, "claude"), "./test/fakeclaude"], { cwd: repoRoot });
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser.close();
+  fs.rmSync(binDir, { recursive: true, force: true });
+});
+
+function gitRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: dir });
+  git("init", "-q");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "user.name", "Test");
+  git("commit", "-q", "--allow-empty", "-m", "start");
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+// start brings up a server on a fresh workspace and opens the page.
+async function start(t, prepare) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "khodam-page")));
+  const e = { root, workspace: path.join(root, "ws"), home: path.join(root, "home") };
+  e.data = path.join(e.workspace, "notes", "board");
+  gitRepo(path.join(e.workspace, "notes"));
+  gitRepo(path.join(e.workspace, "alpha"));
+  gitRepo(path.join(e.workspace, "group", "beta"));
+  for (const d of [e.data, e.home, path.join(root, "uploads")]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(root, "coordinator.md"), "coordinate\n");
+  if (prepare) prepare(e);
+
+  const port = await freePort();
+  e.base = "http://127.0.0.1:" + port;
+  e.env = { ...process.env, HOME: e.home, PATH: binDir + ":" + process.env.PATH, FAKE_CLAUDE_STATE: path.join(root, "sessions.json") };
+  let log = "";
+  const server = spawn(path.join(binDir, "khodam"), ["serve", "-listen", "127.0.0.1:" + port, "-workspace", e.workspace, "-data", e.data,
+    "-uploads", path.join(root, "uploads"), "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md")], { env: e.env });
+  server.stdout.on("data", (d) => { log += d; });
+  server.stderr.on("data", (d) => { log += d; });
+
+  const context = await browser.newContext({ viewport: { width: 1500, height: 900 } });
+  e.page = await context.newPage();
+  const pageErrors = [];
+  e.page.on("pageerror", (err) => pageErrors.push(String(err)));
+  t.after(async () => {
+    await context.close();
+    server.kill("SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
+    assert.deepEqual(pageErrors, [], "script errors in the page\nserver log:\n" + log);
+  });
+
+  e.api = async (p, body) => {
+    const res = await fetch(e.base + p, body === undefined ? {} : {
+      method: "POST", headers: { Origin: e.base, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    assert.ok(res.ok, p + ": " + res.status + " " + text);
+    return JSON.parse(text);
+  };
+  for (let i = 0; i < 100; i++) {
+    try {
+      const b = await (await fetch(e.base + "/api/board")).json();
+      if (b.coordinator) break;
+    } catch { /* not listening yet */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await e.page.goto(e.base + "/");
+  return e;
+}
+
+const item = (repo, task, weight, extra) => ({
+  title: "", kind: "item", state: "active", weight, value: "own-product", repo, task, dueDate: "", dueHardness: "",
+  system: "", waitingOn: "", instruction: "do " + task, reason: "", draft: false, ...extra,
+});
+
+const row = (page, name) => page.locator("#list .row", { hasText: name });
+const terminal = (page) => page.locator("#term .xterm-rows");
+const expectText = (locator, text) => locator.filter({ hasText: text }).first().waitFor({ timeout: 8000 });
+async function typeInTerminal(page, text) {
+  await page.locator("#term").click();
+  await page.keyboard.type(text);
+  await page.keyboard.press("Enter");
+}
+// The list groups, as [heading, [row names]].
+async function groups(page) {
+  return page.evaluate(() => {
+    const out = [];
+    for (const n of document.querySelectorAll("#list > *")) {
+      if (n.tagName === "H2") out.push([n.textContent, []]);
+      else if (out.length) out[out.length - 1][1].push(n.querySelector(".name").textContent);
+    }
+    return out;
+  });
+}
+const group = async (page, title) => ((await groups(page)).find(([h]) => h.includes(title)) || [null, null])[1];
+
+test("opens on the coordinator with its session and the overview", async (t) => {
+  const { page } = await start(t);
+  await expectText(terminal(page), "FAKE SESSION notes:coordinator");
+  assert.match(await row(page, "Coordinator").getAttribute("class"), /selected/);
+  await expectText(page.locator("#load"), "Load 0/8");
+  await expectText(page.locator("#deadline"), "No hard deadline");
+  const overview = await page.locator("#record").innerText();
+  for (const heading of ["Overview", "DEADLINES, NEXT 14 DAYS", "WAITING ON OTHERS", "FILED TODAY"]) assert.ok(overview.includes(heading), heading);
+  assert.equal(await page.title(), "Khodam");
+  assert.equal(await page.locator("h2", { hasText: "STOPPED" }).count(), 0);
+  // What is typed reaches the session.
+  await typeInTerminal(page, "file this note");
+  await expectText(terminal(page), "You said: file this note");
+});
+
+test("the New form requires weight and value, then creates the item and shows its worker", async (t) => {
+  const { page } = await start(t);
+  await page.click("#newButton");
+  await page.fill("#f-repo", "group/beta");
+  await page.fill("#f-task", "first-task");
+  await page.fill("#f-instruction", "begin the first task");
+  await page.click("form.fields button:has-text('Start')");
+  await expectText(page.locator(".formError"), "Choose a weight");
+  await page.check("input[name=weight][value=heavy]");
+  await page.click("form.fields button:has-text('Start')");
+  await expectText(page.locator(".formError"), "Choose a value");
+  assert.equal(await page.locator("#f-value").inputValue(), "", "no value is preselected");
+  await page.selectOption("#f-value", "paid-delivery");
+  await page.fill("#f-dueDate", "2031-04-01");
+  await page.click("form.fields button:has-text('Start')");
+  await expectText(page.locator(".formError"), "invalid due hardness");
+  await page.check("input[name=dueHardness][value=hard]");
+  await page.click("form.fields button:has-text('Start')");
+
+  await expectText(terminal(page), "FAKE SESSION beta:first-task");
+  assert.deepEqual(await group(page, "ACTIVE"), ["beta:first-task"]);
+  assert.match(await row(page, "beta:first-task").getAttribute("class"), /selected/);
+  assert.equal(await row(page, "beta:first-task").locator(".meta").innerText(), "▮▮");
+  assert.equal(await row(page, "beta:first-task").getAttribute("title"), "beta:first-task");
+  await expectText(page.locator("#load"), "Load 2/8");
+  assert.equal(await page.locator("#load").getAttribute("class"), "calm");
+  await expectText(page.locator("#deadline"), "beta:first-task, 1 Apr");
+  const record = await page.locator("#record").innerText();
+  for (const text of ["Paid delivery", "heavy", "1 Apr (hard", "group/beta", "Reply to: begin the first task", "created"]) assert.ok(record.includes(text), text + "\n" + record);
+  // Park is in the item's header; Stop worker is above the terminal.
+  assert.equal(await page.locator("#record .itemHead button", { hasText: "Park" }).count(), 1);
+  assert.equal(await page.locator("#barButtons button", { hasText: "Stop worker" }).count(), 1);
+});
+
+test("a worker's question moves the item to Needs you and into the tab title", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "chat", "light"));
+  await row(page, "alpha:chat").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:chat");
+  await typeInTerminal(page, "/ask");
+  await page.waitForFunction(() => document.title === "(1) Khodam", null, { timeout: 8000 });
+  assert.deepEqual(await group(page, "NEEDS YOU"), ["alpha:chat"]);
+  assert.deepEqual(await group(page, "ACTIVE"), []);
+  await typeInTerminal(page, "the second one");
+  await page.waitForFunction(() => document.title === "Khodam", null, { timeout: 8000 });
+  assert.equal(await group(page, "NEEDS YOU"), null);
+  // Selecting something else leaves the worker running.
+  await row(page, "Coordinator").click();
+  await expectText(terminal(page), "FAKE SESSION notes:coordinator");
+  const b = await api("/api/board");
+  assert.equal(b.items[0].worker.running, true);
+});
+
+test("/exit ends the session; the item stays and offers Resume", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "short", "light"));
+  await row(page, "alpha:short").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:short");
+  await typeInTerminal(page, "/exit");
+  await expectText(page.locator("#status"), "stopped; its conversation is kept");
+  assert.equal(await page.locator("#term").isHidden(), true);
+  // It stays ended across the next polls; nothing attaches to it again.
+  await new Promise((r) => setTimeout(r, 4000));
+  assert.equal(await page.locator("#term").isHidden(), true);
+  assert.equal((await api("/api/board")).items[0].worker.running, false);
+  assert.deepEqual(await group(page, "ACTIVE"), ["alpha:short"]);
+  await page.click("#barButtons button:has-text('Resume')");
+  await expectText(terminal(page), "FAKE SESSION alpha:short");
+  await expectText(page.locator("#status"), "idle");
+});
+
+test("parking a hard deadline asks why; the parked item shows its handoff note", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "report", "heavy", { dueDate: "2031-05-05", dueHardness: "hard" }));
+  await row(page, "alpha:report").click();
+  await page.click("#record .itemHead button:has-text('Park')");
+  await expectText(page.locator("#reasonQuestion"), "hard deadline on 2031-05-05");
+  await page.click("#reasonCancel");
+  assert.deepEqual(await group(page, "ACTIVE"), ["alpha:report"], "cancelling leaves the item active");
+
+  await page.click("#record .itemHead button:has-text('Park')");
+  await page.fill("#reasonText", "waiting for the figures");
+  await page.click("#reasonOk");
+  await expectText(page.locator("#list h2"), "PARKED (1)");
+  assert.deepEqual(await group(page, "PARKED"), [], "Parked is collapsed");
+  await expectText(page.locator("#load"), "Load 0/8");
+  await expectText(page.locator("#note"), "Reply to: do report");
+  await expectText(page.locator("#record"), "parked (reason: waiting for the figures)");
+  await page.locator("#list h2", { hasText: "PARKED" }).click();
+  assert.deepEqual(await group(page, "PARKED"), ["alpha:report"]);
+
+  // Activated again, the item offers to resume its worker's conversation.
+  await page.click("#record .itemHead button:has-text('Activate')");
+  await expectText(page.locator("#load"), "Load 2/8");
+  await page.click("#barButtons button:has-text('Resume')");
+  await expectText(terminal(page), "FAKE SESSION alpha:report");
+});
+
+test("an active item without a session offers to start its worker", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "later", "light", { state: "parked", instruction: "" }));
+  await api("/api/items/alpha-later/activate", {});
+  await page.reload();
+  await row(page, "alpha:later").click();
+  await expectText(page.locator("#note"), "START ITS WORKER");
+  await page.fill("#startInstruction", "begin now");
+  await page.click("#note button:has-text('Start worker')");
+  await expectText(terminal(page), "FAKE SESSION alpha:later");
+});
+
+test("reaching the load limit asks for a reason and raises a banner that is dismissed once", async (t) => {
+  const e = await start(t);
+  const { page, api } = e;
+  for (const task of ["one", "two", "three"]) await api("/api/items", item("alpha", task, "heavy"));
+  await api("/api/items", item("alpha", "small", "light"));
+  await page.reload();
+  await expectText(page.locator("#load"), "Load 7/8");
+  assert.equal(await page.locator("#load").getAttribute("class"), "stretch");
+  assert.equal(await page.locator(".flag").count(), 0);
+
+  await page.click("#newButton");
+  await page.fill("#f-repo", "alpha");
+  await page.fill("#f-task", "four");
+  await page.check("input[name=weight][value=light]");
+  await page.selectOption("#f-value", "personal");
+  await page.fill("#f-instruction", "one more");
+  await page.click("form.fields button:has-text('Start')");
+  await expectText(page.locator("#reasonQuestion"), "load to 8 of 8");
+  await page.fill("#reasonText", "urgent, small is parked tomorrow");
+  await page.click("#reasonOk");
+
+  await expectText(page.locator("#load"), "Load 8/8");
+  assert.equal(await page.locator("#load").getAttribute("class"), "full");
+  await expectText(page.locator(".flag"), "Load is 8 of 8");
+  await page.click(".flag button:has-text('Dismiss')");
+  await page.locator(".flag").waitFor({ state: "detached" });
+  await page.reload();
+  await expectText(page.locator("#load"), "Load 8/8");
+  assert.equal(await page.locator(".flag").count(), 0, "a dismissed banner stays away");
+  const log = fs.readFileSync(path.join(e.data, "log", "priority.jsonl"), "utf8");
+  assert.ok(log.includes("urgent, small is parked tomorrow"));
+});
+
+test("systems expand to their members and carry the sum of their load", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("", "", "", { title: "Payment stack", kind: "system", instruction: "" }));
+  await api("/api/items", item("alpha", "gateway", "heavy", { system: "payment-stack" }));
+  await api("/api/items", item("group/beta", "ledger", "light", { system: "payment-stack", instruction: "ASK which ledger" }));
+  await page.reload();
+  await expectText(page.locator("#list"), "Payment stack");
+  assert.deepEqual(await group(page, "ACTIVE"), ["▾ Payment stack", "alpha:gateway", "beta:ledger"]);
+  assert.equal(await row(page, "Payment stack").locator(".meta").innerText(), "▮▮▮");
+  assert.match(await row(page, "beta:ledger").getAttribute("class"), /child.*need|need.*child/);
+  await expectText(page.locator("#load"), "Load 3/8");
+  await row(page, "Payment stack").click();
+  await expectText(page.locator("#note"), "MEMBERS");
+  await expectText(page.locator("#note"), "waiting on you");
+  await row(page, "Payment stack").click(); // a second click folds it
+  await row(page, "▸ Payment stack").waitFor({ timeout: 8000 });
+  assert.deepEqual(await group(page, "ACTIVE"), ["▸ Payment stack"]);
+});
+
+test("a session started by hand is listed as untracked and can be adopted", async (t) => {
+  const e = await start(t);
+  const { page } = e;
+  execFileSync(path.join(binDir, "claude"), ["--bg", "--name", "side quest", "look around"], { cwd: path.join(e.workspace, "alpha"), env: e.env });
+  await row(page, "side quest").waitFor({ timeout: 8000 });
+  assert.deepEqual(await group(page, "UNTRACKED"), ["side quest"]);
+  await expectText(page.locator("#load"), "Load 0/8");
+  await row(page, "side quest").click();
+  await expectText(page.locator("#record"), "Not tracked");
+  await page.click("#record .itemHead button:has-text('Adopt')");
+  await page.fill("#f-task", "side-quest");
+  await page.check("input[name=weight][value=light]");
+  await page.selectOption("#f-value", "capacity-building");
+  await page.click("form.fields button:has-text('Adopt')");
+  await row(page, "alpha:side-quest").waitFor({ timeout: 8000 });
+  assert.deepEqual(await group(page, "ACTIVE"), ["alpha:side-quest"]);
+  assert.equal(await group(page, "UNTRACKED"), null);
+  await expectText(page.locator("#load"), "Load 1/8");
+});
+
+test("waiting items show days waiting; filings can be undone from the overview", async (t) => {
+  const { page, api } = await start(t, (e) => {
+    const since = new Date(Date.now() - 9 * 86400000);
+    const day = since.getFullYear() + "-" + String(since.getMonth() + 1).padStart(2, "0") + "-" + String(since.getDate()).padStart(2, "0");
+    fs.mkdirSync(path.join(e.data, "items"), { recursive: true });
+    fs.writeFileSync(path.join(e.data, "items", "quote.json"), JSON.stringify({
+      id: "quote", title: "Quote for the integrator", kind: "item", state: "waiting", weight: "light", value: "unpaid-pursuit",
+      waiting: { on: "their procurement", since: day }, draft: true, created: "2031-01-01T00:00:00Z", updated: "2031-01-01T00:00:00Z",
+    }));
+    fs.writeFileSync(path.join(e.data, "items", "broken.json"), "{ not json");
+  });
+  await api("/api/items", item("alpha", "idea", "light", { state: "parked", instruction: "" }));
+  await page.reload();
+  await expectText(page.locator("#problems"), "Problem: broken.json");
+  assert.equal(await row(page, "Quote for the integrator").locator(".meta").innerText(), "9 d");
+  assert.match(await row(page, "Quote for the integrator").getAttribute("class"), /draft/);
+  await expectText(page.locator("#record"), "Quote for the integrator  ·  their procurement");
+  await row(page, "Quote for the integrator").click();
+  await expectText(page.locator("#record .draftNote"), "Draft");
+
+  await row(page, "Coordinator").click();
+  page.once("dialog", (d) => d.accept());
+  await page.locator("#record .line", { hasText: "new item alpha-idea" }).locator(".undo").click();
+  await expectText(page.locator("#record"), "undo new item alpha-idea");
+  await expectText(page.locator("#list h2"), "PARKED (0)");
+});
+
+test("Stop worker stops the session after confirmation", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "long", "light", { instruction: "WORK on it" }));
+  await row(page, "alpha:long").click();
+  await expectText(page.locator("#status"), "alpha:long  ·  working");
+  page.once("dialog", (d) => d.dismiss());
+  await page.click("#barButtons button:has-text('Stop worker')");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await api("/api/board")).items[0].worker.running, true, "declining the confirmation stops nothing");
+  page.once("dialog", (d) => d.accept());
+  await page.click("#barButtons button:has-text('Stop worker')");
+  await expectText(page.locator("#status"), "stopped; its conversation is kept");
+  assert.equal((await api("/api/board")).items[0].state, "active");
+});
+
+test("an image dropped on the page is stored and its path typed into the session", async (t) => {
+  const e = await start(t);
+  const { page } = e;
+  await expectText(terminal(page), "FAKE SESSION notes:coordinator");
+  await page.evaluate(() => {
+    const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([png], "shot.png", { type: "image/png" }));
+    window.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+  });
+  await expectText(terminal(page), "uploads/");
+  const stored = fs.readdirSync(path.join(e.root, "uploads"));
+  assert.equal(stored.length, 1);
+  assert.match(stored[0], /\.png$/);
+});

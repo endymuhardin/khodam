@@ -378,7 +378,7 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 					// in a plain terminal. To leave one running, select
 					// another session in the page instead.
 					stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
-					err := s.Claude.Stop(stopCtx, id)
+					err := s.Harness.StopWorker(stopCtx, id)
 					stopCancel()
 					if err != nil {
 						slog.Error("stop session after exit", "id", id, "error", err)

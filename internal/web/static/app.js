@@ -31,6 +31,7 @@ const encoder = new TextEncoder();
 let socket = null;
 let attachedId = null; // short id of the session shown in the terminal
 let lostConnection = null; // short id whose view closed while it still runs
+let endedHere = null; // short id whose session ended in this view; not attached again until Resume
 
 function sendResize() {
   if (socket && socket.readyState === WebSocket.OPEN) {
@@ -55,6 +56,7 @@ function closeSocket() {
 function attach(worker) {
   closeSocket();
   lostConnection = null;
+  endedHere = null;
   attachedId = worker.id;
   term.reset();
   const ws = new WebSocket("ws://" + location.host + "/ws/attach?id=" + encodeURIComponent(worker.id));
@@ -67,7 +69,8 @@ function attach(worker) {
     attachedId = null;
     // "session ended" is expected. Anything else while the session still
     // runs is a lost connection and offers Reconnect.
-    if (e.reason !== "session ended") lostConnection = worker.id;
+    if (e.reason === "session ended") endedHere = worker.id;
+    else lostConnection = worker.id;
     await refresh();
   };
   socket = ws;
@@ -386,6 +389,9 @@ function renderCentre() {
   const worker = sel.worker;
   const buttons = $("barButtons");
   buttons.replaceChildren();
+  // The session list can lag a moment behind a session that just ended
+  // here; attaching again would resume it.
+  if (worker && endedHere === worker.id) worker.running = false;
   const live = worker && worker.running && worker.attachable;
 
   if (live && lostConnection !== worker.id) {
@@ -689,8 +695,11 @@ $("newButton").onclick = () => { creating = !creating; adopting = false; renderR
 // ------------------------------------------------------------------- cycle
 
 let refreshing = false;
+let refreshAgain = false;
 async function refresh() {
-  if (refreshing) return;
+  // A request made while one is in flight runs right after it, so a click
+  // is never lost to the poll.
+  if (refreshing) { refreshAgain = true; return; }
   refreshing = true;
   try {
     const res = await fetch("/api/board");
@@ -710,6 +719,7 @@ async function refresh() {
     setStatus("Cannot read the board: " + err.message, true);
   } finally {
     refreshing = false;
+    if (refreshAgain) { refreshAgain = false; refresh(); }
   }
 }
 

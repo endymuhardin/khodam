@@ -3,33 +3,94 @@
 Personal work harness: one web page to coordinate Claude Code background
 sessions across repositories.
 
-Status: proof of the session pane. The page lists sessions and attaches to a
-background session in a browser terminal. Images can be dropped or pasted
-into a session.
+- Work is tracked as items. An item has a weight (heavy or light), a value,
+  an optional due date and a state: active, waiting, parked or closed.
+- An item with a repository and a task has a worker: a Claude Code
+  background session named `<repository folder>:<task>`, shown in a terminal
+  in the page.
+- A coordinator session is started with the server and pinned on top. It
+  files items and starts workers through the same server, using the
+  `khodam` command.
+- The top bar shows the weighted load of the active items (heavy 2, light 1)
+  against a limit of 8, and the nearest hard deadline.
+- Two flags are raised as a banner, each dismissed once: load at the limit,
+  and three consecutive evenings with input after 21:00.
+- A reason is asked for only on a trade-off: an activation that brings the
+  load to the limit, or parking an item with a hard deadline.
 
 ## Run
 
 ```sh
-go build -o khodam ./cmd/khodam
-./khodam -listen 127.0.0.1:7070 -workspace ~/workspace -uploads /path/to/existing/dir
+make build
+./khodam serve -listen 127.0.0.1:7070 -workspace ~/workspace \
+  -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
+  -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
 ```
 
-`-workspace` is required: the directory under which the repositories live.
-Workers are started only in git repositories below it and are named
-`<repository folder>:<task>`.
+Every setting is required; there are no defaults.
 
-`-uploads` is required: an existing directory outside any repository. Images
-dropped on or pasted into the page are stored there and their path is typed
-into the session.
+- `-listen`: loopback address only. The page gives a terminal on this
+  machine and has no login. State-changing requests and WebSocket
+  connections from another origin are refused.
+- `-workspace`: directory under which the repositories live. Workers are
+  started only in git repositories below it.
+- `-data`: existing directory inside a git repository. Items, notes, logs and
+  flag state are files there; every change is committed with the prefix
+  `khodam: `. Nothing is pushed.
+- `-uploads`: existing directory outside any repository. Images dropped on
+  or pasted into the page are stored there and their path is typed into the
+  session.
+- `-coordinator-repo`: repository, relative to the workspace, in which the
+  coordinator session `<repo>:coordinator` runs.
+- `-coordinator-instructions`: file the coordinator is told to read when it
+  is first started.
 
-`-listen` is required and must be a loopback address: the page gives a
-terminal on this machine and has no login. WebSocket connections from other
-origins are refused.
+## Data
+
+```
+<data>/items/<id>.json   one item per file
+<data>/notes/<id>.md     handoff note, written when a worker is set aside
+<data>/log/events.jsonl  what happened to each item
+<data>/log/priority.jsonl  activations and parkings with reason and load
+<data>/flags.json        which raised flags were dismissed
+```
+
+Item files are decoded strictly. A file that does not parse, has an unknown
+field or fails validation is reported on the page and left out; it is not
+repaired. Session state, idle time and the last reply are read from Claude
+Code when the page asks and are not stored.
+
+## Command-line client
+
+```sh
+khodam -url http://127.0.0.1:7070 board
+khodam -url http://127.0.0.1:7070 item create -kind item -state active \
+  -repo <repo> -task <task> -weight heavy -value paid-delivery -instruction "..."
+khodam -url http://127.0.0.1:7070 item park <id> -reason "..."
+```
+
+Run `khodam` without arguments for the full list.
+
+## Test
+
+```sh
+make test
+```
+
+`test/fakeclaude` stands in for the `claude` executable, so no session is
+started and nothing is spent. `make test-server` runs the built server over
+HTTP, WebSocket and the command-line client. `make test-page` drives the page
+in headless Chromium and needs Playwright among the global npm packages; the
+repository has no npm dependencies.
 
 ## Layout
 
-- `cmd/khodam` — entry point
-- `internal/runner` — the only code that calls the `claude` executable
+- `cmd/khodam` — server and command-line client
+- `internal/store` — item files, logs, notes, git commits
+- `internal/harness` — the rules: load, flags, reasons, item actions
+- `internal/runner` — the only code that calls the `claude` executable or
+  reads its transcripts
 - `internal/web` — HTTP server, terminal relay, static page
 - `internal/web/static/vendor` — xterm.js 6.0.0 and addon-fit 0.11.0, copied
   from the npm packages `@xterm/xterm` and `@xterm/addon-fit` (MIT)
+- `internal/web/static/mock.html` — the layout mock the page was built from
