@@ -50,7 +50,7 @@
   #pane.note { font-size: 13px; }
   #pane .dim { color: var(--dim); } #pane .q { color: var(--need); } #pane .ok { color: var(--ok); }
 
-  #record { border-left: 1px solid var(--line); overflow-y: auto; padding: 8px 12px 14px; }
+  #record { overflow-y: auto; padding: 8px 12px 14px; }
   #record h1 { font-size: 13px; margin: 0 0 6px; }
   #record h2 { margin: 14px 0 3px; }
   #record dl { display: grid; grid-template-columns: 84px 1fr; gap: 1px 8px; margin: 0; }
@@ -61,6 +61,13 @@
   #record .line .when { color: var(--dim); min-width: 52px; }
   #record .line .what { flex: 1; }
   #record .undo { cursor: pointer; color: var(--dim); }
+  #side { border-left: 1px solid var(--line); display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
+  #sideBar { display: flex; justify-content: flex-end; padding: 3px 10px; border-bottom: 1px solid var(--line); }
+  #newForm { display: grid; gap: 5px; }
+  #newForm label { color: var(--dim); margin-top: 4px; }
+  #newForm input[type=text], #newForm select, #newForm textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); padding: 2px 5px; width: 100%; }
+  #newForm textarea { min-height: 6em; resize: vertical; }
+  #newForm .choice { display: flex; gap: 14px; }
 </style>
 </head>
 <body>
@@ -79,7 +86,10 @@
     <div id="bar"><span id="barText"></span><span id="barButtons" style="flex:none"></span></div>
     <pre id="pane"></pre>
   </div>
-  <aside id="record"></aside>
+  <aside id="side">
+    <div id="sideBar"><button id="newButton">+ New</button></div>
+    <div id="record"></div>
+  </aside>
 </div>
 <script>
 "use strict";
@@ -161,7 +171,7 @@ function row(key, it) {
   else if (it.weight === "heavy") meta = "H";
   const m = el("span", "meta tag", meta);
   r.appendChild(m);
-  r.onclick = () => { if (it.kind === "system" && key === selected) open[key] = !open[key]; selected = key; render(); };
+  r.onclick = () => { if (it.kind === "system" && key === selected) open[key] = !open[key]; selected = key; creating = false; render(); };
   return r;
 }
 
@@ -262,9 +272,35 @@ function lines(rec, title, rows, undo) {
   }
 }
 
+let creating = false;
+$("newButton").onclick = () => { creating = !creating; render(); };
+
+// The form starts a standalone worker and creates its item in one step.
+// Weight and value have no preselected choice.
+function renderNewForm(rec) {
+  rec.appendChild(el("h1", "", "New item"));
+  const f = el("form"); f.id = "newForm";
+  f.innerHTML = `
+    <label>Repository</label><input type="text" placeholder="pick from the repositories under the workspace">
+    <label>Task name</label><input type="text" placeholder="task-name">
+    <label>Weight</label>
+    <div class="choice"><label><input type="radio" name="w"> heavy</label><label><input type="radio" name="w"> light</label></div>
+    <label>Value</label>
+    <select><option value="">— choose —</option><option>Paid delivery</option><option>Unpaid pursuit</option><option>Obligation</option>
+      <option>Own product</option><option>Capacity building</option><option>Personal</option></select>
+    <label>Due date (optional)</label><input type="text" placeholder="YYYY-MM-DD, and hard or soft">
+    <label>First instruction</label><textarea placeholder="what the worker should begin with"></textarea>
+    <div class="actions"><button type="button">Start</button><button type="button" id="cancelNew">Cancel</button></div>
+    <p class="dim" style="color:var(--dim);margin-top:8px">Creates the item and starts the worker <i>repository:task-name</i>. With the load at 7 of 8, a heavy item would ask what to park and why.</p>`;
+  rec.appendChild(f);
+  f.querySelector("#cancelNew").onclick = () => { creating = false; render(); };
+}
+
 function renderRecord() {
   const it = items[selected], rec = $("record");
   rec.replaceChildren();
+  $("newButton").textContent = creating ? "Close" : "+ New";
+  if (creating) return renderNewForm(rec);
   if (it.kind === "coordinator") {
     rec.appendChild(el("h1", "", "Overview"));
     lines(rec, "DEADLINES, NEXT 14 DAYS", [["14 Jan", "tax reply (hard)", "due"], ["15 Jan", "monthly tax filing (hard)", "due"], ["10 Jan", "blog post (soft)"]]);
