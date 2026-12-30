@@ -14,6 +14,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -176,6 +179,20 @@ func (s Server) upload(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"path": path})
 }
 
+// titlePattern matches a terminal title sequence. The runner sets the title
+// to "... claude agents" when its client leaves a session for its own
+// session browser, which happens on /exit and on the left arrow.
+var titlePattern = regexp.MustCompile("\\x1b\\][02];([^\\x07\\x1b]*)(?:\\x07|\\x1b\\\\)")
+
+func showsSessionBrowser(output []byte) bool {
+	for _, m := range titlePattern.FindAllSubmatch(output, -1) {
+		if strings.HasSuffix(string(m[1]), "claude agents") {
+			return true
+		}
+	}
+	return false
+}
+
 type control struct {
 	Type string `json:"type"`
 	Cols uint16 `json:"cols"`
@@ -216,12 +233,30 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	// closeWith ends the view once, telling the page why.
+	var once sync.Once
+	closeWith := func(reason string) {
+		once.Do(func() {
+			slog.Info("closing view", "id", id, "reason", reason)
+			conn.Close(websocket.StatusNormalClosure, reason)
+			cancel()
+		})
+	}
+
 	go func() {
 		defer cancel()
 		buf := make([]byte, 32*1024)
+		var tail []byte
 		for {
 			n, err := tty.Read(buf)
 			if n > 0 {
+				// A title sequence may be split across two reads.
+				scan := append(tail, buf[:n]...)
+				if showsSessionBrowser(scan) {
+					closeWith("detached")
+					return
+				}
+				tail = append(tail[:0], scan[max(0, len(scan)-256):]...)
 				if werr := conn.Write(ctx, websocket.MessageBinary, buf[:n]); werr != nil {
 					return
 				}
@@ -231,6 +266,30 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 					slog.Error("read terminal", "id", id, "error", err)
 				}
 				return
+			}
+		}
+	}()
+
+	// End the view when the session's process ends.
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				running, err := s.Claude.Running(ctx, id)
+				if err != nil {
+					if ctx.Err() == nil {
+						slog.Error("watch session", "id", id, "error", err)
+					}
+					continue
+				}
+				if !running {
+					closeWith("session ended")
+					return
+				}
 			}
 		}
 	}()
@@ -278,6 +337,6 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 		cmd.Process.Kill()
 		<-done
 	}
-	conn.Close(websocket.StatusNormalClosure, "")
+	closeWith("")
 	slog.Info("detached", "id", id)
 }

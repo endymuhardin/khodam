@@ -83,10 +83,34 @@ func (c Claude) AttachCommand(ctx context.Context, id string) (*exec.Cmd, error)
 	}
 	for _, s := range sessions {
 		if s.ID == id && s.Kind == "background" {
-			return exec.Command(c.Bin, "attach", id), nil
+			cmd := exec.Command(c.Bin, "attach", id)
+			// Run the client in the session's own folder, which is already
+			// trusted, and not in the folder the server was started from.
+			cmd.Dir = s.Cwd
+			return cmd, nil
 		}
 	}
 	return nil, fmt.Errorf("no background session with id %q", id)
+}
+
+// Ended reports whether a session has no running process.
+func (s Session) Ended() bool {
+	return s.State == "stopped" || s.State == "failed" || s.Status == ""
+}
+
+// Running reports whether the background session with this id still has a
+// running process.
+func (c Claude) Running(ctx context.Context, id string) (bool, error) {
+	sessions, err := c.List(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, s := range sessions {
+		if s.ID == id {
+			return !s.Ended(), nil
+		}
+	}
+	return false, nil
 }
 
 // Repos returns the git repositories under the workspace, as paths relative

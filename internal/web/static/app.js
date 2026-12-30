@@ -93,6 +93,10 @@ function attach(session) {
       setStatus(session.name + " is no longer listed.");
     } else if (ended(now)) {
       select(now);
+    } else if (e.reason === "detached") {
+      // The session was left from inside (/exit or the left arrow). It runs on.
+      term.reset();
+      setStatus(session.name + "  ·  left, still running. To end it use Stop, or /stop inside it.");
     } else {
       setStatus("Connection to " + session.name + " closed" + (e.reason ? ": " + e.reason : "") + ". The session is still running; use Reconnect.", true);
     }
@@ -189,6 +193,10 @@ function render(sessions) {
   group("STOPPED", bg.filter(ended));
   group("UNTRACKED", sessions.filter((s) => s.kind !== "background"));
   const current = bg.find((s) => s.id === selectedId);
+  // A session can end a moment after its view closed; keep the bar current.
+  if (current && ended(current) && !socket) {
+    setStatus(current.name + "  ·  " + current.state + ", not running. Resume continues its conversation.");
+  }
   stopEl.hidden = !current || ended(current);
   const connected = socket && socket.readyState <= WebSocket.OPEN;
   resumeEl.hidden = !current || Boolean(connected);
