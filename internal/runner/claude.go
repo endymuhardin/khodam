@@ -34,6 +34,8 @@ type Claude struct {
 	// Workspace is the directory under which every repository lives. Workers
 	// are only started in git repositories below it.
 	Workspace string
+	// ProjectsDir is where the runner keeps its transcripts.
+	ProjectsDir string
 }
 
 var (
@@ -133,9 +135,53 @@ func (c Claude) Repos() ([]string, error) {
 	return repos, nil
 }
 
+// WorkerName is the name given to the worker for a task in a repository.
+func WorkerName(repo, task string) string {
+	return filepath.Base(repo) + ":" + task
+}
+
+// ValidTask reports whether a task name is acceptable.
+func ValidTask(task string) bool { return taskPattern.MatchString(task) }
+
+// RepoOf returns the repository a session belongs to, relative to the
+// workspace. A session that works in a worktree reports the worktree's
+// folder, so the folder is walked upwards until a repository's main checkout
+// is found.
+func (c Claude) RepoOf(cwd string) string {
+	dir := cwd
+	if i := strings.Index(dir, "/.claude/worktrees/"); i >= 0 {
+		dir = dir[:i]
+	}
+	rel, err := filepath.Rel(c.Workspace, dir)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return ""
+	}
+	return rel
+}
+
 // Start begins a background session in a repository. The worker is named
-// "<repository folder>:<task>". It returns the new session's short id.
-func (c Claude) Start(ctx context.Context, repo, task, instruction string) (string, error) {
+// "<repository folder>:<task>". It returns the new session.
+func (c Claude) Start(ctx context.Context, repo, task, instruction string) (Session, error) {
+	id, err := c.start(ctx, repo, task, instruction)
+	if err != nil {
+		return Session{}, err
+	}
+	sessions, err := c.List(ctx)
+	if err != nil {
+		return Session{}, err
+	}
+	for _, s := range sessions {
+		if s.ID == id {
+			return s, nil
+		}
+	}
+	return Session{}, fmt.Errorf("session %s was started but is not listed", id)
+}
+
+func (c Claude) start(ctx context.Context, repo, task, instruction string) (string, error) {
 	if !taskPattern.MatchString(task) {
 		return "", fmt.Errorf("invalid task %q: lowercase letters, digits and hyphens only", task)
 	}
@@ -153,13 +199,13 @@ func (c Claude) Start(ctx context.Context, repo, task, instruction string) (stri
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		return "", fmt.Errorf("%q is not a git repository: %w", dir, err)
 	}
-	name := filepath.Base(dir) + ":" + task
+	name := WorkerName(repo, task)
 	sessions, err := c.List(ctx)
 	if err != nil {
 		return "", err
 	}
 	for _, s := range sessions {
-		if s.Name == name && s.State != "stopped" && s.State != "failed" && (s.State != "done" || s.Status != "") {
+		if s.Name == name && !s.Ended() {
 			return "", fmt.Errorf("a worker named %q is already running (%s)", name, s.ID)
 		}
 	}
@@ -181,5 +227,15 @@ func (c Claude) Stop(ctx context.Context, id string) error {
 		return fmt.Errorf("invalid session id %q", id)
 	}
 	_, err := c.run(ctx, "", "stop", id)
+	return err
+}
+
+// Remove takes an ended background session off the runner's list. Its
+// conversation is kept by the runner.
+func (c Claude) Remove(ctx context.Context, id string) error {
+	if !idPattern.MatchString(id) {
+		return fmt.Errorf("invalid session id %q", id)
+	}
+	_, err := c.run(ctx, "", "rm", id)
 	return err
 }

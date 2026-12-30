@@ -1,0 +1,222 @@
+// Command fakeclaude stands in for the claude executable in tests. It keeps
+// its sessions in a JSON file and behaves like the parts of the real runner
+// that the harness uses: listing, starting, stopping, removing and attaching.
+//
+// The first instruction steers a started session:
+//
+//	contains "ASK"    the session waits on the user (blocked)
+//	contains "WORK"   the session is working
+//	contains "OLD3D"  the user's last input is dated three days ago
+//
+// Typed into an attached session:
+//
+//	/ask   the session starts waiting on the user
+//	/exit  the client leaves for the session browser (title "claude agents")
+//	/stop  the session ends
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type session struct {
+	ID         string `json:"id,omitempty"`
+	SessionID  string `json:"sessionId"`
+	Name       string `json:"name"`
+	Cwd        string `json:"cwd"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status,omitempty"`
+	State      string `json:"state,omitempty"`
+	WaitingFor string `json:"waitingFor,omitempty"`
+	StartedAt  int64  `json:"startedAt"`
+	Pid        int    `json:"pid"`
+}
+
+func statePath() string {
+	p := os.Getenv("FAKE_CLAUDE_STATE")
+	if p == "" {
+		fail("FAKE_CLAUDE_STATE is not set")
+	}
+	return p
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func load() []session {
+	data, err := os.ReadFile(statePath())
+	if os.IsNotExist(err) {
+		return []session{}
+	}
+	if err != nil {
+		fail("read state: %v", err)
+	}
+	var s []session
+	if err := json.Unmarshal(data, &s); err != nil {
+		fail("parse state: %v", err)
+	}
+	return s
+}
+
+func save(s []session) {
+	data, _ := json.Marshal(s)
+	tmp := statePath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		fail("write state: %v", err)
+	}
+	if err := os.Rename(tmp, statePath()); err != nil {
+		fail("write state: %v", err)
+	}
+}
+
+func hexString(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func transcript(sessionID string) string {
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".claude", "projects", "fake")
+	os.MkdirAll(dir, 0o755)
+	return filepath.Join(dir, sessionID+".jsonl")
+}
+
+func appendTranscript(sessionID, typ, text string, at time.Time) {
+	line, _ := json.Marshal(map[string]any{"type": typ, "timestamp": at.UTC().Format(time.RFC3339Nano),
+		"message": map[string]any{"role": typ, "content": text}})
+	f, err := os.OpenFile(transcript(sessionID), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		fail("transcript: %v", err)
+	}
+	defer f.Close()
+	f.Write(append(line, '\n'))
+}
+
+func update(id string, change func(*session)) {
+	sessions := load()
+	for i := range sessions {
+		if sessions[i].ID == id {
+			change(&sessions[i])
+			save(sessions)
+			return
+		}
+	}
+	fail("no session %s", id)
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		fail("fakeclaude: no command")
+	}
+	switch {
+	case args[0] == "agents":
+		data, _ := json.Marshal(load())
+		fmt.Println(string(data))
+
+	case args[0] == "--bg":
+		if len(args) != 4 || args[1] != "--name" {
+			fail("usage: --bg --name NAME INSTRUCTION")
+		}
+		cwd, _ := os.Getwd()
+		if _, err := os.Stat(filepath.Join(cwd, ".untrusted")); err == nil {
+			fail("Workspace not trusted. Run `claude` in %s once and accept the trust prompt, then retry.", cwd)
+		}
+		id := hexString(4)
+		s := session{ID: id, SessionID: id + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(6),
+			Name: args[2], Cwd: cwd, Kind: "background", Status: "idle", State: "done", StartedAt: time.Now().UnixMilli(), Pid: os.Getpid()}
+		instruction := args[3]
+		if strings.Contains(instruction, "ASK") {
+			s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed"
+		}
+		if strings.Contains(instruction, "WORK") {
+			s.Status, s.State = "busy", "working"
+		}
+		at := time.Now()
+		if strings.Contains(instruction, "OLD3D") {
+			at = at.Add(-73 * time.Hour)
+		}
+		appendTranscript(s.SessionID, "user", instruction, at)
+		appendTranscript(s.SessionID, "assistant", "Reply to: "+instruction, at.Add(time.Second))
+		save(append(load(), s))
+		fmt.Printf("backgrounded · %s · %s\n", id, s.Name)
+
+	case args[0] == "stop" && len(args) == 2:
+		update(args[1], func(s *session) {
+			s.Status, s.WaitingFor = "", ""
+			if s.State != "done" {
+				s.State = "stopped"
+			}
+		})
+		fmt.Println("stopped", args[1])
+
+	case args[0] == "rm" && len(args) == 2:
+		sessions := load()
+		kept := sessions[:0]
+		found := false
+		for _, s := range sessions {
+			if s.ID == args[1] {
+				found = true
+				continue
+			}
+			kept = append(kept, s)
+		}
+		if !found {
+			fail("no session %s", args[1])
+		}
+		save(kept)
+		fmt.Println("removed", args[1])
+
+	case args[0] == "attach" && len(args) == 2:
+		attach(args[1])
+
+	default:
+		fail("fakeclaude: unsupported command %v", args)
+	}
+}
+
+func attach(id string) {
+	var name, sessionID string
+	update(id, func(s *session) {
+		name, sessionID = s.Name, s.SessionID
+		if s.Status == "" {
+			s.Status, s.State = "idle", "done" // attaching resumes an ended session
+		}
+	})
+	fmt.Printf("FAKE SESSION %s\r\n> ", name)
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		line := strings.TrimSpace(in.Text())
+		switch line {
+		case "/exit":
+			// The real client leaves the session and shows its session browser.
+			fmt.Print("\x1b]0;claude agents\x07")
+			fmt.Print("FAKE SESSION BROWSER\r\n")
+		case "/stop":
+			update(id, func(s *session) { s.Status, s.WaitingFor = "", "" })
+			fmt.Print("stopped\r\n")
+			return
+		case "/ask":
+			update(id, func(s *session) { s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed" })
+			fmt.Print("Which one?\r\n> ")
+		case "":
+			fmt.Print("> ")
+		default:
+			update(id, func(s *session) { s.Status, s.State, s.WaitingFor = "idle", "done", "" })
+			appendTranscript(sessionID, "user", line, time.Now())
+			appendTranscript(sessionID, "assistant", "You said: "+line, time.Now())
+			fmt.Printf("You said: %s\r\n> ", line)
+		}
+	}
+}

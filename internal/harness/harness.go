@@ -1,0 +1,881 @@
+// Package harness holds the rules: what is on the board, what counts toward
+// the load, when a reason is required and when a flag is raised.
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"khodam/internal/runner"
+	"khodam/internal/store"
+)
+
+const (
+	// LoadLimit is the weighted load at which the load flag is raised.
+	LoadLimit = 8
+	// CutoffHour is the hour after which an evening counts as late.
+	CutoffHour = 21
+	// LateRun is the number of consecutive late evenings that raises a flag.
+	LateRun = 3
+)
+
+// ReasonRequired is returned when an action is a trade-off and no reason was
+// given. The message is the question to put to the user.
+type ReasonRequired struct{ Question string }
+
+func (e ReasonRequired) Error() string { return e.Question }
+
+// Runner is what the harness needs from the agent runner.
+type Runner interface {
+	List(ctx context.Context) ([]runner.Session, error)
+	Start(ctx context.Context, repo, task, instruction string) (runner.Session, error)
+	Stop(ctx context.Context, id string) error
+	Remove(ctx context.Context, id string) error
+	Activity(sessionID string) (runner.Activity, error)
+	LateDays(since time.Time, hour int, loc *time.Location) (map[string]bool, error)
+	RepoOf(cwd string) string
+}
+
+type Harness struct {
+	Store  store.Store
+	Runner Runner
+	// CoordinatorRepo is the repository the coordinator session lives in,
+	// relative to the workspace.
+	CoordinatorRepo string
+	Now             func() time.Time
+
+	mu       sync.Mutex
+	sessions []runner.Session
+	listedAt time.Time
+	late     map[string]bool
+	lateAt   time.Time
+	lateErr  error
+}
+
+const coordinatorTask = "coordinator"
+
+func (h *Harness) CoordinatorName() string {
+	return runner.WorkerName(h.CoordinatorRepo, coordinatorTask)
+}
+
+// Sessions returns the runner's session list, at most two seconds old.
+func (h *Harness) Sessions(ctx context.Context) ([]runner.Session, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessions != nil && h.Now().Sub(h.listedAt) < 2*time.Second {
+		return h.sessions, nil
+	}
+	sessions, err := h.Runner.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sessions == nil {
+		sessions = []runner.Session{}
+	}
+	h.sessions, h.listedAt = sessions, h.Now()
+	return sessions, nil
+}
+
+func (h *Harness) forgetSessions() {
+	h.mu.Lock()
+	h.sessions = nil
+	h.mu.Unlock()
+}
+
+// Worker is the session serving an item, as the page needs it.
+type Worker struct {
+	ID         string `json:"id"`
+	SessionID  string `json:"sessionId"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Cwd        string `json:"cwd"`
+	Status     string `json:"status"`
+	State      string `json:"state"`
+	WaitingFor string `json:"waitingFor"`
+	Running    bool   `json:"running"`
+	// Attachable is true when the session can be shown in the page.
+	Attachable bool `json:"attachable"`
+}
+
+func toWorker(s runner.Session) *Worker {
+	return &Worker{ID: s.ID, SessionID: s.SessionID, Name: s.Name, Kind: s.Kind, Cwd: s.Cwd, Status: s.Status,
+		State: s.State, WaitingFor: s.WaitingFor, Running: !s.Ended(), Attachable: s.Kind == "background"}
+}
+
+// Row is one item on the board with what is computed for it.
+type Row struct {
+	store.Item
+	Name     string  `json:"name"`
+	Worker   *Worker `json:"worker"`
+	NeedsYou bool    `json:"needsYou"`
+	Load     int     `json:"load"`
+	// Fade is 0 to 3: how long the worker has gone without input.
+	Fade      int    `json:"fade"`
+	LastInput string `json:"lastInput,omitempty"`
+	// WaitingDays is the number of days since a waiting item's last contact.
+	WaitingDays int `json:"waitingDays"`
+	// DueDays is the number of days until the due date.
+	DueDays int `json:"dueDays"`
+}
+
+type Flag struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+type Deadline struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Date     string `json:"date"`
+	Hardness string `json:"hardness"`
+	Days     int    `json:"days"`
+}
+
+type Board struct {
+	Now             string         `json:"now"`
+	CoordinatorName string         `json:"coordinatorName"`
+	Coordinator     *Worker        `json:"coordinator"`
+	Items           []Row          `json:"items"`
+	Untracked       []Worker       `json:"untracked"`
+	Load            int            `json:"load"`
+	Limit           int            `json:"limit"`
+	NextDeadline    *Deadline      `json:"nextDeadline"`
+	Deadlines       []Deadline     `json:"deadlines"`
+	Filed           []store.Filing `json:"filed"`
+	Flags           []Flag         `json:"flags"`
+	Problems        []string       `json:"problems"`
+	Values          []string       `json:"values"`
+}
+
+// Name is how an item is shown: its worker name when it has one.
+func Name(it store.Item) string {
+	if it.Repo != "" {
+		return runner.WorkerName(it.Repo, it.Task)
+	}
+	return it.Title
+}
+
+// sessionFor finds the session serving an item: by recorded session id, or
+// else the newest session carrying the worker's name.
+func sessionFor(it store.Item, sessions []runner.Session) (runner.Session, bool) {
+	if it.SessionID != "" {
+		for _, s := range sessions {
+			if s.SessionID == it.SessionID {
+				return s, true
+			}
+		}
+		return runner.Session{}, false
+	}
+	if it.Repo == "" {
+		return runner.Session{}, false
+	}
+	name := runner.WorkerName(it.Repo, it.Task)
+	var best runner.Session
+	found := false
+	for _, s := range sessions {
+		if s.Name == name && s.Kind == "background" && (!found || s.StartedAt > best.StartedAt) {
+			best, found = s, true
+		}
+	}
+	return best, found
+}
+
+func daysBetween(from, to time.Time) int {
+	y1, m1, d1 := from.Date()
+	y2, m2, d2 := to.Date()
+	a := time.Date(y1, m1, d1, 0, 0, 0, 0, time.UTC)
+	b := time.Date(y2, m2, d2, 0, 0, 0, 0, time.UTC)
+	return int(b.Sub(a).Hours() / 24)
+}
+
+func fadeFor(idle time.Duration) int {
+	switch {
+	case idle >= 72*time.Hour:
+		return 3
+	case idle >= 24*time.Hour:
+		return 2
+	case idle >= 4*time.Hour:
+		return 1
+	}
+	return 0
+}
+
+// TotalLoad is the weighted load of the active items.
+func TotalLoad(items []store.Item) int {
+	total := 0
+	for _, it := range items {
+		total += it.Load()
+	}
+	return total
+}
+
+// Board assembles everything the page shows.
+func (h *Harness) Board(ctx context.Context) (Board, error) {
+	now := h.Now()
+	items, problems := h.Store.Items()
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return Board{}, err
+	}
+	b := Board{Now: now.Format(time.RFC3339), CoordinatorName: h.CoordinatorName(), Limit: LoadLimit,
+		Items: []Row{}, Untracked: []Worker{}, Deadlines: []Deadline{}, Filed: []store.Filing{}, Flags: []Flag{},
+		Problems: problems, Values: store.Values, Load: TotalLoad(items)}
+	if b.Problems == nil {
+		b.Problems = []string{}
+	}
+
+	claimed := map[string]bool{}
+	var coordinator runner.Session
+	haveCoordinator := false
+	for _, s := range sessions {
+		if s.Name == b.CoordinatorName && s.Kind == "background" && (!haveCoordinator || s.StartedAt > coordinator.StartedAt) {
+			coordinator, haveCoordinator = s, true
+		}
+	}
+	for _, s := range sessions {
+		if s.Name == b.CoordinatorName && s.Kind == "background" {
+			claimed[s.SessionID] = true
+		}
+	}
+	if haveCoordinator {
+		b.Coordinator = toWorker(coordinator)
+	}
+
+	for _, it := range items {
+		if it.State == store.StateClosed {
+			if s, ok := sessionFor(it, sessions); ok {
+				claimed[s.SessionID] = true
+			}
+			continue
+		}
+		row := Row{Item: it, Name: Name(it), Load: it.Load()}
+		if s, ok := sessionFor(it, sessions); ok {
+			claimed[s.SessionID] = true
+			row.Worker = toWorker(s)
+			if it.State == store.StateActive {
+				row.NeedsYou = s.State == "blocked" || s.Status == "waiting"
+				if act, err := h.Runner.Activity(s.SessionID); err == nil && !act.LastInput.IsZero() {
+					row.LastInput = act.LastInput.Format(time.RFC3339)
+					row.Fade = fadeFor(now.Sub(act.LastInput))
+				}
+			}
+		}
+		if it.Waiting != nil {
+			if since, err := time.ParseInLocation("2006-01-02", it.Waiting.Since, now.Location()); err == nil {
+				row.WaitingDays = daysBetween(since, now)
+			}
+		}
+		if it.Due != nil {
+			if due, err := time.ParseInLocation("2006-01-02", it.Due.Date, now.Location()); err == nil {
+				row.DueDays = daysBetween(now, due)
+				d := Deadline{ID: it.ID, Name: row.Name, Date: it.Due.Date, Hardness: it.Due.Hardness, Days: row.DueDays}
+				if row.DueDays <= 14 {
+					b.Deadlines = append(b.Deadlines, d)
+				}
+				if it.Due.Hardness == "hard" && (b.NextDeadline == nil || d.Date < b.NextDeadline.Date) {
+					next := d
+					b.NextDeadline = &next
+				}
+			}
+		}
+		b.Items = append(b.Items, row)
+	}
+	// A system's load is the sum of its members'.
+	for i := range b.Items {
+		if b.Items[i].Kind != store.KindSystem {
+			continue
+		}
+		for _, other := range b.Items {
+			if other.System == b.Items[i].ID {
+				b.Items[i].Load += other.Load
+				b.Items[i].NeedsYou = b.Items[i].NeedsYou || other.NeedsYou
+			}
+		}
+	}
+	sort.SliceStable(b.Deadlines, func(i, j int) bool {
+		if (b.Deadlines[i].Hardness == "hard") != (b.Deadlines[j].Hardness == "hard") {
+			return b.Deadlines[i].Hardness == "hard"
+		}
+		return b.Deadlines[i].Date < b.Deadlines[j].Date
+	})
+
+	for _, s := range sessions {
+		if !claimed[s.SessionID] {
+			b.Untracked = append(b.Untracked, *toWorker(s))
+		}
+	}
+
+	y, m, d := now.Date()
+	feed, err := h.Store.Feed(time.Date(y, m, d, 0, 0, 0, 0, now.Location()))
+	if err != nil {
+		b.Problems = append(b.Problems, "activity feed: "+err.Error())
+	} else if feed != nil {
+		b.Filed = feed
+	}
+
+	flags, err := h.flags(b.Load, now)
+	if err != nil {
+		b.Problems = append(b.Problems, "flags: "+err.Error())
+	}
+	b.Flags = append(b.Flags, flags...)
+	return b, nil
+}
+
+// lateDays returns the late evenings of the last two weeks, refreshed at
+// most every five minutes because it reads every recent transcript.
+func (h *Harness) lateDays(now time.Time) (map[string]bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.late != nil && now.Sub(h.lateAt) < 5*time.Minute {
+		return h.late, h.lateErr
+	}
+	late, err := h.Runner.LateDays(now.AddDate(0, 0, -14), CutoffHour, now.Location())
+	if late == nil {
+		late = map[string]bool{}
+	}
+	h.late, h.lateErr, h.lateAt = late, err, now
+	return late, err
+}
+
+// lateRun returns the first day and the length of the run of consecutive
+// late evenings that ends today or yesterday.
+func lateRun(late map[string]bool, now time.Time) (string, int) {
+	day := now
+	if !late[day.Format("2006-01-02")] {
+		day = day.AddDate(0, 0, -1)
+	}
+	n, first := 0, ""
+	for late[day.Format("2006-01-02")] {
+		n++
+		first = day.Format("2006-01-02")
+		day = day.AddDate(0, 0, -1)
+	}
+	return first, n
+}
+
+func (h *Harness) flags(load int, now time.Time) ([]Flag, error) {
+	state, err := h.Store.Flags()
+	if err != nil {
+		return nil, err
+	}
+	var flags []Flag
+	if load < LoadLimit && state.LoadDismissed {
+		// The load dropped below the limit: the flag may be raised again.
+		state.LoadDismissed = false
+		if err := h.Store.SaveFlags(state); err != nil {
+			return nil, err
+		}
+		if _, err := h.Store.Commit("load back under the limit"); err != nil {
+			return nil, err
+		}
+	}
+	if load >= LoadLimit && !state.LoadDismissed {
+		flags = append(flags, Flag{ID: "load", Text: fmt.Sprintf("Load is %d of %d. Too many heavy items at once is what leads to late evenings.", load, LoadLimit)})
+	}
+	late, err := h.lateDays(now)
+	if err != nil {
+		return flags, err
+	}
+	if first, n := lateRun(late, now); n >= LateRun && state.EveningRunDismissed != first {
+		flags = append(flags, Flag{ID: "evenings", Text: fmt.Sprintf("%d evenings in a row past %d:00, since %s.", n, CutoffHour, first)})
+	}
+	return flags, nil
+}
+
+// DismissFlag records that the user has seen a flag.
+func (h *Harness) DismissFlag(id string) error {
+	now := h.Now()
+	state, err := h.Store.Flags()
+	if err != nil {
+		return err
+	}
+	switch id {
+	case "load":
+		state.LoadDismissed = true
+	case "evenings":
+		late, err := h.lateDays(now)
+		if err != nil {
+			return err
+		}
+		first, n := lateRun(late, now)
+		if n < LateRun {
+			return errors.New("there is no run of late evenings to dismiss")
+		}
+		state.EveningRunDismissed = first
+	default:
+		return fmt.Errorf("unknown flag %q", id)
+	}
+	if err := h.Store.SaveFlags(state); err != nil {
+		return err
+	}
+	_, err = h.Store.Commit("flag dismissed: " + id)
+	return err
+}
+
+func (h *Harness) stamp() string { return h.Now().Format(time.RFC3339) }
+
+func (h *Harness) record(it store.Item, typ, text, reason string) error {
+	return h.Store.AppendEvent(store.Event{Time: h.stamp(), Item: it.ID, Type: typ, Text: text, Reason: reason})
+}
+
+func (h *Harness) prioritise(it store.Item, action, reason string, before, after int) error {
+	return h.Store.AppendPriority(store.Priority{Time: h.stamp(), Item: it.ID, Action: action, Reason: reason, LoadBefore: before, LoadAfter: after})
+}
+
+func (h *Harness) currentLoad() int {
+	items, _ := h.Store.Items()
+	return TotalLoad(items)
+}
+
+var slugUnsafe = regexp.MustCompile(`[^a-z0-9.]+`)
+
+// Slug turns free text into an item id.
+func Slug(text string) string {
+	s := strings.Trim(slugUnsafe.ReplaceAllString(strings.ToLower(text), "-"), "-.")
+	if len(s) > 80 {
+		s = strings.Trim(s[:80], "-.")
+	}
+	return s
+}
+
+// NewItem is what is needed to create an item.
+type NewItem struct {
+	Title       string `json:"title"`
+	Kind        string `json:"kind"`
+	State       string `json:"state"`
+	Weight      string `json:"weight"`
+	Value       string `json:"value"`
+	DueDate     string `json:"dueDate"`
+	DueHardness string `json:"dueHardness"`
+	System      string `json:"system"`
+	Repo        string `json:"repo"`
+	Task        string `json:"task"`
+	WaitingOn   string `json:"waitingOn"`
+	// Instruction, when given, starts the item's worker.
+	Instruction string `json:"instruction"`
+	Reason      string `json:"reason"`
+	Draft       bool   `json:"draft"`
+}
+
+// Create adds an item and, when an instruction is given, starts its worker.
+func (h *Harness) Create(ctx context.Context, n NewItem) (store.Item, error) {
+	now := h.stamp()
+	it := store.Item{Title: strings.TrimSpace(n.Title), Kind: n.Kind, State: n.State, Weight: n.Weight, Value: n.Value,
+		System: n.System, Repo: strings.Trim(n.Repo, "/"), Task: n.Task, Draft: n.Draft, Created: now, Updated: now}
+	if it.Kind == "" {
+		return it, errors.New("kind is required: item or system")
+	}
+	if it.State == "" {
+		return it, errors.New("state is required: active, waiting or parked")
+	}
+	if it.State == store.StateClosed {
+		return it, errors.New("an item cannot be created closed")
+	}
+	if it.Repo != "" {
+		if !runner.ValidTask(it.Task) {
+			return it, fmt.Errorf("invalid task %q: lowercase letters, digits and hyphens only", it.Task)
+		}
+		it.ID = Slug(runner.WorkerName(it.Repo, it.Task))
+		if it.Title == "" {
+			it.Title = runner.WorkerName(it.Repo, it.Task)
+		}
+	} else {
+		it.ID = Slug(it.Title)
+	}
+	if n.DueDate != "" {
+		it.Due = &store.Due{Date: n.DueDate, Hardness: n.DueHardness}
+	}
+	if it.State == store.StateWaiting {
+		it.Waiting = &store.Waiting{On: strings.TrimSpace(n.WaitingOn), Since: h.Now().Format("2006-01-02")}
+	}
+	if err := it.Validate(); err != nil {
+		return it, err
+	}
+	if h.Store.Exists(it.ID) {
+		return it, fmt.Errorf("an item with id %q already exists", it.ID)
+	}
+	if it.System != "" {
+		parent, err := h.Store.Item(it.System)
+		if err != nil || parent.Kind != store.KindSystem {
+			return it, fmt.Errorf("%q is not a system", it.System)
+		}
+	}
+	if n.Instruction != "" && (it.Repo == "" || it.State != store.StateActive) {
+		return it, errors.New("a worker is started only for an active item that has a repository and task")
+	}
+	before := h.currentLoad()
+	after := before + it.Load()
+	reason := strings.TrimSpace(n.Reason)
+	if it.Load() > 0 && after >= LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Starting this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	}
+	if n.Instruction != "" {
+		s, err := h.Runner.Start(ctx, it.Repo, it.Task, n.Instruction)
+		if err != nil {
+			return it, err
+		}
+		h.forgetSessions()
+		it.SessionID = s.SessionID
+	}
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "created", it.State, reason); err != nil {
+		return it, err
+	}
+	if it.Load() > 0 {
+		if err := h.prioritise(it, "activated", reason, before, after); err != nil {
+			return it, err
+		}
+	}
+	_, err := h.Store.Commit("new item " + it.ID)
+	return it, err
+}
+
+// StartWorker starts the worker of an existing active item.
+func (h *Harness) StartWorker(ctx context.Context, id, instruction string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.Repo == "" {
+		return it, errors.New("this item has no repository and task, so it has no worker")
+	}
+	if it.State != store.StateActive {
+		return it, errors.New("activate the item before starting its worker")
+	}
+	s, err := h.Runner.Start(ctx, it.Repo, it.Task, instruction)
+	if err != nil {
+		return it, err
+	}
+	h.forgetSessions()
+	it.SessionID, it.Updated = s.SessionID, h.stamp()
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "worker-started", "", ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("worker started for " + it.ID)
+	return it, err
+}
+
+// Activate moves a parked or waiting item to active.
+func (h *Harness) Activate(ctx context.Context, id, reason string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.State != store.StateParked && it.State != store.StateWaiting {
+		return it, fmt.Errorf("item is %s; only a parked or waiting item is activated", it.State)
+	}
+	reason = strings.TrimSpace(reason)
+	before := h.currentLoad()
+	it.State, it.Waiting, it.Updated = store.StateActive, nil, h.stamp()
+	after := before + it.Load()
+	if it.Load() > 0 && after >= LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Activating this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	}
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "activated", "", reason); err != nil {
+		return it, err
+	}
+	if err := h.prioritise(it, "activated", reason, before, after); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("activate " + it.ID)
+	return it, err
+}
+
+// handoff stops an item's worker and keeps its last reply as the item's
+// handoff note.
+func (h *Harness) handoff(ctx context.Context, it store.Item) error {
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return err
+	}
+	s, ok := sessionFor(it, sessions)
+	if !ok {
+		return nil
+	}
+	if act, err := h.Runner.Activity(s.SessionID); err != nil {
+		slog.Error("read worker's last reply", "item", it.ID, "error", err)
+	} else if act.LastReply != "" {
+		note := fmt.Sprintf("Worker's last reply when it was set aside on %s:\n\n%s", h.Now().Format("2006-01-02 15:04"), act.LastReply)
+		if err := h.Store.WriteNote(it.ID, note); err != nil {
+			return err
+		}
+	}
+	if !s.Ended() && s.Kind == "background" {
+		if err := h.Runner.Stop(ctx, s.ID); err != nil {
+			return err
+		}
+		h.forgetSessions()
+	}
+	return nil
+}
+
+// Park sets an active item aside, stopping its worker.
+func (h *Harness) Park(ctx context.Context, id, reason string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.State != store.StateActive {
+		return it, fmt.Errorf("item is %s; only an active item is parked", it.State)
+	}
+	reason = strings.TrimSpace(reason)
+	if it.Due != nil && it.Due.Hardness == "hard" && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("This item has a hard deadline on %s. Why is it being parked?", it.Due.Date)}
+	}
+	if err := h.handoff(ctx, it); err != nil {
+		return it, err
+	}
+	before := h.currentLoad()
+	it.State, it.Updated = store.StateParked, h.stamp()
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "parked", "", reason); err != nil {
+		return it, err
+	}
+	if err := h.prioritise(it, "parked", reason, before, before-store.Item{Kind: it.Kind, State: store.StateActive, Weight: it.Weight}.Load()); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("park " + it.ID)
+	return it, err
+}
+
+// Wait marks an item as waiting on someone else.
+func (h *Harness) Wait(ctx context.Context, id, on string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.State == store.StateClosed {
+		return it, errors.New("item is closed")
+	}
+	if it.State == store.StateActive {
+		if err := h.handoff(ctx, it); err != nil {
+			return it, err
+		}
+	}
+	it.State, it.Updated = store.StateWaiting, h.stamp()
+	it.Waiting = &store.Waiting{On: strings.TrimSpace(on), Since: h.Now().Format("2006-01-02")}
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "waiting", "on "+it.Waiting.On, ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("waiting " + it.ID)
+	return it, err
+}
+
+// Close ends an item with its outcome and takes its session off the list.
+func (h *Harness) Close(ctx context.Context, id, outcome string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.State == store.StateClosed {
+		return it, errors.New("item is already closed")
+	}
+	outcome = strings.TrimSpace(outcome)
+	if outcome == "" {
+		return it, errors.New("an outcome is required to close an item")
+	}
+	if err := h.handoff(ctx, it); err != nil {
+		return it, err
+	}
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return it, err
+	}
+	if s, ok := sessionFor(it, sessions); ok && s.Kind == "background" {
+		if err := h.Runner.Remove(ctx, s.ID); err != nil {
+			return it, err
+		}
+		h.forgetSessions()
+	}
+	it.State, it.Waiting, it.Updated = store.StateClosed, nil, h.stamp()
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "closed", outcome, ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("close " + it.ID)
+	return it, err
+}
+
+// Note adds a line to an item's log.
+func (h *Harness) Note(id, text string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return it, errors.New("a note needs text")
+	}
+	if err := h.record(it, "note", text, ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("note on " + it.ID)
+	return it, err
+}
+
+// Adopt turns an untracked session into an item.
+func (h *Harness) Adopt(ctx context.Context, sessionID string, n NewItem) (store.Item, error) {
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return store.Item{}, err
+	}
+	var s runner.Session
+	found := false
+	for _, x := range sessions {
+		if x.SessionID == sessionID {
+			s, found = x, true
+		}
+	}
+	if !found {
+		return store.Item{}, fmt.Errorf("no session %q", sessionID)
+	}
+	items, _ := h.Store.Items()
+	for _, it := range items {
+		if it.SessionID == sessionID {
+			return it, fmt.Errorf("session already belongs to item %q", it.ID)
+		}
+	}
+	now := h.stamp()
+	title := strings.TrimSpace(n.Title)
+	if title == "" {
+		title = s.Name
+	}
+	it := store.Item{ID: Slug(title), Title: title, Kind: store.KindItem, State: store.StateActive, Weight: n.Weight,
+		Value: n.Value, SessionID: sessionID, Created: now, Updated: now}
+	if repo := h.Runner.RepoOf(s.Cwd); repo != "" && runner.ValidTask(n.Task) {
+		it.Repo, it.Task = repo, n.Task
+		it.ID = Slug(runner.WorkerName(repo, n.Task))
+	}
+	if err := it.Validate(); err != nil {
+		return it, err
+	}
+	if h.Store.Exists(it.ID) {
+		return it, fmt.Errorf("an item with id %q already exists", it.ID)
+	}
+	before := h.currentLoad()
+	after := before + it.Load()
+	reason := strings.TrimSpace(n.Reason)
+	if after >= LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Adopting this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	}
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "adopted", s.Name, reason); err != nil {
+		return it, err
+	}
+	if err := h.prioritise(it, "activated", reason, before, after); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("adopt session as " + it.ID)
+	return it, err
+}
+
+// RemoveSession takes an ended session that belongs to no item off the list.
+func (h *Harness) RemoveSession(ctx context.Context, shortID string) error {
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.ID == shortID {
+			if !s.Ended() {
+				return errors.New("the session is still running; stop it first")
+			}
+			if err := h.Runner.Remove(ctx, shortID); err != nil {
+				return err
+			}
+			h.forgetSessions()
+			return nil
+		}
+	}
+	return fmt.Errorf("no session %q", shortID)
+}
+
+// StopWorker stops a background session without changing any item.
+func (h *Harness) StopWorker(ctx context.Context, shortID string) error {
+	if err := h.Runner.Stop(ctx, shortID); err != nil {
+		return err
+	}
+	h.forgetSessions()
+	return nil
+}
+
+// Detail is one item with its narrative.
+type Detail struct {
+	Row       Row           `json:"item"`
+	Note      string        `json:"note"`
+	LastReply string        `json:"lastReply"`
+	Log       []store.Event `json:"log"`
+}
+
+func (h *Harness) Detail(ctx context.Context, id string) (Detail, error) {
+	board, err := h.Board(ctx)
+	if err != nil {
+		return Detail{}, err
+	}
+	for _, row := range board.Items {
+		if row.ID != id {
+			continue
+		}
+		d := Detail{Row: row, Log: []store.Event{}}
+		if d.Note, err = h.Store.Note(id); err != nil {
+			return d, err
+		}
+		events, err := h.Store.Events(id)
+		if err != nil {
+			return d, err
+		}
+		if len(events) > 20 {
+			events = events[len(events)-20:]
+		}
+		if events != nil {
+			d.Log = events
+		}
+		if row.Worker != nil {
+			if act, err := h.Runner.Activity(row.Worker.SessionID); err == nil {
+				d.LastReply = act.LastReply
+			}
+		}
+		return d, nil
+	}
+	return Detail{}, fmt.Errorf("no open item %q", id)
+}
+
+// EnsureCoordinator starts the coordinator session when none exists.
+func (h *Harness) EnsureCoordinator(ctx context.Context, instruction string) error {
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.Name == h.CoordinatorName() && s.Kind == "background" {
+			return nil
+		}
+	}
+	_, err = h.Runner.Start(ctx, h.CoordinatorRepo, coordinatorTask, instruction)
+	h.forgetSessions()
+	return err
+}

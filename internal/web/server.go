@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/creack/pty"
 
+	"khodam/internal/harness"
 	"khodam/internal/runner"
 )
 
@@ -30,7 +31,8 @@ import (
 var staticFiles embed.FS
 
 type Server struct {
-	Claude runner.Claude
+	Harness *harness.Harness
+	Claude  runner.Claude
 	// UploadDir receives images dropped or pasted into the page. It must
 	// exist and must lie outside any repository.
 	UploadDir string
@@ -57,23 +59,180 @@ func (s Server) Handler() (http.Handler, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		files.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("GET /api/sessions", s.sessions)
 	mux.HandleFunc("GET /ws/attach", s.attach)
 	mux.HandleFunc("POST /api/uploads", s.upload)
 	mux.HandleFunc("GET /api/repos", s.repos)
-	mux.HandleFunc("POST /api/workers", s.startWorker)
-	mux.HandleFunc("POST /api/workers/{id}/stop", s.stopWorker)
+	mux.HandleFunc("GET /api/board", s.board)
+	mux.HandleFunc("GET /api/items/{id}", s.item)
+	mux.HandleFunc("POST /api/items", s.createItem)
+	mux.HandleFunc("POST /api/items/{id}/{action}", s.itemAction)
+	mux.HandleFunc("POST /api/sessions/{id}/{action}", s.sessionAction)
+	mux.HandleFunc("POST /api/flags/{id}/dismiss", s.dismissFlag)
+	mux.HandleFunc("POST /api/filed/{hash}/undo", s.undo)
 	return mux, nil
 }
 
-func (s Server) sessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := s.Claude.List(r.Context())
+// fail writes an error. A missing reason is answered with 409 and the
+// question to ask, so the page can ask it and send the request again.
+func fail(w http.ResponseWriter, what string, err error) {
+	var need harness.ReasonRequired
+	if errors.As(err, &need) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"reasonRequired": need.Question})
+		return
+	}
+	slog.Error(what, "error", err)
+	http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		slog.Error("bad request body", "path", r.URL.Path, "error", err)
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (s Server) board(w http.ResponseWriter, r *http.Request) {
+	b, err := s.Harness.Board(r.Context())
 	if err != nil {
-		slog.Error("list sessions", "error", err)
+		slog.Error("assemble board", "error", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, sessions)
+	writeJSON(w, b)
+}
+
+func (s Server) item(w http.ResponseWriter, r *http.Request) {
+	d, err := s.Harness.Detail(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, d)
+}
+
+func (s Server) createItem(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	var req harness.NewItem
+	if !decode(w, r, &req) {
+		return
+	}
+	it, err := s.Harness.Create(r.Context(), req)
+	if err != nil {
+		fail(w, "create item", err)
+		return
+	}
+	slog.Info("created item", "id", it.ID)
+	writeJSON(w, it)
+}
+
+func (s Server) itemAction(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	var req struct {
+		Reason      string `json:"reason"`
+		On          string `json:"on"`
+		Outcome     string `json:"outcome"`
+		Text        string `json:"text"`
+		Instruction string `json:"instruction"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	id, action := r.PathValue("id"), r.PathValue("action")
+	var err error
+	var it any
+	switch action {
+	case "park":
+		it, err = s.Harness.Park(r.Context(), id, req.Reason)
+	case "activate":
+		it, err = s.Harness.Activate(r.Context(), id, req.Reason)
+	case "wait":
+		it, err = s.Harness.Wait(r.Context(), id, req.On)
+	case "close":
+		it, err = s.Harness.Close(r.Context(), id, req.Outcome)
+	case "note":
+		it, err = s.Harness.Note(id, req.Text)
+	case "start":
+		it, err = s.Harness.StartWorker(r.Context(), id, req.Instruction)
+	default:
+		http.Error(w, "unknown action "+action, http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		fail(w, action+" item "+id, err)
+		return
+	}
+	slog.Info("item action", "id", id, "action", action)
+	writeJSON(w, it)
+}
+
+func (s Server) sessionAction(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	id, action := r.PathValue("id"), r.PathValue("action")
+	switch action {
+	case "stop":
+		if err := s.Harness.StopWorker(r.Context(), id); err != nil {
+			fail(w, "stop session "+id, err)
+			return
+		}
+	case "remove":
+		if err := s.Harness.RemoveSession(r.Context(), id); err != nil {
+			fail(w, "remove session "+id, err)
+			return
+		}
+	case "adopt":
+		var req harness.NewItem
+		if !decode(w, r, &req) {
+			return
+		}
+		it, err := s.Harness.Adopt(r.Context(), id, req)
+		if err != nil {
+			fail(w, "adopt session "+id, err)
+			return
+		}
+		slog.Info("adopted session", "session", id, "item", it.ID)
+		writeJSON(w, it)
+		return
+	default:
+		http.Error(w, "unknown action "+action, http.StatusNotFound)
+		return
+	}
+	slog.Info("session action", "id", id, "action", action)
+	writeJSON(w, map[string]string{"id": id})
+}
+
+func (s Server) dismissFlag(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	if err := s.Harness.DismissFlag(r.PathValue("id")); err != nil {
+		fail(w, "dismiss flag", err)
+		return
+	}
+	writeJSON(w, map[string]string{"id": r.PathValue("id")})
+}
+
+func (s Server) undo(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	if err := s.Harness.Store.Undo(r.PathValue("hash")); err != nil {
+		fail(w, "undo", err)
+		return
+	}
+	slog.Info("undid filing", "hash", r.PathValue("hash"))
+	writeJSON(w, map[string]string{"hash": r.PathValue("hash")})
 }
 
 // sameOrigin refuses a state-changing request that does not come from the
@@ -102,44 +261,6 @@ func (s Server) repos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, repos)
-}
-
-func (s Server) startWorker(w http.ResponseWriter, r *http.Request) {
-	if !sameOrigin(w, r) {
-		return
-	}
-	var req struct {
-		Repo        string `json:"repo"`
-		Task        string `json:"task"`
-		Instruction string `json:"instruction"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		slog.Error("bad start request", "error", err)
-		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	id, err := s.Claude.Start(r.Context(), req.Repo, req.Task, req.Instruction)
-	if err != nil {
-		slog.Error("start worker", "repo", req.Repo, "task", req.Task, "error", err)
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-		return
-	}
-	slog.Info("started worker", "repo", req.Repo, "task", req.Task, "id", id)
-	writeJSON(w, map[string]string{"id": id})
-}
-
-func (s Server) stopWorker(w http.ResponseWriter, r *http.Request) {
-	if !sameOrigin(w, r) {
-		return
-	}
-	id := r.PathValue("id")
-	if err := s.Claude.Stop(r.Context(), id); err != nil {
-		slog.Error("stop worker", "id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-		return
-	}
-	slog.Info("stopped worker", "id", id)
-	writeJSON(w, map[string]string{"id": id})
 }
 
 // upload stores one image and answers with its absolute path, which the page

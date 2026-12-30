@@ -1,79 +1,42 @@
+// Command khodam runs the harness server and, as a client of that server,
+// lets a session create and move items and start or stop workers.
 package main
 
 import (
-	"flag"
-	"log/slog"
-	"net"
-	"net/http"
+	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-
-	"khodam/internal/runner"
-	"khodam/internal/web"
 )
 
+const usage = `usage:
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -coordinator-repo REPO
+  khodam -url http://127.0.0.1:PORT board
+  khodam -url URL item show ID
+  khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked
+                             [-repo R -task T] [-due YYYY-MM-DD -hardness hard|soft] [-system ID] [-waiting-on WHO]
+                             [-instruction TEXT] [-reason TEXT] [-draft]
+  khodam -url URL item activate ID [-reason TEXT]
+  khodam -url URL item park ID [-reason TEXT]
+  khodam -url URL item wait ID -on WHO
+  khodam -url URL item close ID -outcome TEXT
+  khodam -url URL item note ID -text TEXT
+  khodam -url URL item start ID -instruction TEXT
+  khodam -url URL session stop|remove ID
+  khodam -url URL undo HASH
+`
+
 func main() {
-	listen := flag.String("listen", "", "address to listen on, loopback only, e.g. 127.0.0.1:7070 (required)")
-	uploads := flag.String("uploads", "", "existing directory, outside any repository, for images dropped into the page (required)")
-	workspace := flag.String("workspace", "", "directory under which the repositories live (required)")
-	flag.Parse()
-
-	if *listen == "" {
-		slog.Error("-listen is required")
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	host, _, err := net.SplitHostPort(*listen)
+	var err error
+	if os.Args[1] == "serve" {
+		err = serve(os.Args[2:])
+	} else {
+		err = client(os.Args[1:])
+	}
 	if err != nil {
-		slog.Error("invalid -listen", "value", *listen, "error", err)
-		os.Exit(2)
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		// The page gives a terminal on this machine and has no login.
-		slog.Error("-listen must be a loopback address", "value", *listen)
-		os.Exit(2)
-	}
-	if *uploads == "" {
-		slog.Error("-uploads is required")
-		os.Exit(2)
-	}
-	uploadDir, err := filepath.Abs(*uploads)
-	if err != nil {
-		slog.Error("invalid -uploads", "value", *uploads, "error", err)
-		os.Exit(2)
-	}
-	if info, err := os.Stat(uploadDir); err != nil || !info.IsDir() {
-		slog.Error("-uploads is not an existing directory", "value", uploadDir, "error", err)
-		os.Exit(2)
-	}
-	if *workspace == "" {
-		slog.Error("-workspace is required")
-		os.Exit(2)
-	}
-	workspaceDir, err := filepath.Abs(*workspace)
-	if err != nil {
-		slog.Error("invalid -workspace", "value", *workspace, "error", err)
-		os.Exit(2)
-	}
-	if info, err := os.Stat(workspaceDir); err != nil || !info.IsDir() {
-		slog.Error("-workspace is not an existing directory", "value", workspaceDir, "error", err)
-		os.Exit(2)
-	}
-	bin, err := exec.LookPath("claude")
-	if err != nil {
-		slog.Error("claude executable not found in PATH", "error", err)
-		os.Exit(1)
-	}
-
-	handler, err := web.Server{Claude: runner.Claude{Bin: bin, Workspace: workspaceDir}, UploadDir: uploadDir}.Handler()
-	if err != nil {
-		slog.Error("build handler", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("listening", "url", "http://"+*listen, "claude", bin)
-	if err := http.ListenAndServe(*listen, handler); err != nil {
-		slog.Error("server stopped", "error", err)
+		fmt.Fprintln(os.Stderr, "khodam:", err)
 		os.Exit(1)
 	}
 }

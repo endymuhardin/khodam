@@ -1,19 +1,20 @@
 "use strict";
 
-const listEl = document.getElementById("list");
-const statusEl = document.getElementById("status");
-const stopEl = document.getElementById("stop");
-const resumeEl = document.getElementById("resume");
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
 
-// A session whose process has ended carries no status.
-const ended = (s) => s.state === "stopped" || s.state === "failed" || !s.status;
+// ---------------------------------------------------------------- terminal
+
 const dark = window.matchMedia("(prefers-color-scheme: dark)");
-
 const themes = {
   dark: { background: "#161616", foreground: "#dcdcdc", cursor: "#dcdcdc" },
   light: { background: "#ffffff", foreground: "#1a1a1a", cursor: "#1a1a1a", selectionBackground: "#c8d8f0" },
 };
-
 const term = new Terminal({
   fontFamily: "ui-monospace, Menlo, monospace",
   fontSize: 15,
@@ -22,30 +23,25 @@ const term = new Terminal({
 });
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
-term.open(document.getElementById("term"));
+term.open($("term"));
 fit.fit();
 dark.addEventListener("change", (e) => { term.options.theme = e.matches ? themes.dark : themes.light; });
 
 const encoder = new TextEncoder();
 let socket = null;
-let selectedId = null;
-
-function setStatus(text, isError) {
-  statusEl.textContent = text;
-  statusEl.classList.toggle("error", Boolean(isError));
-}
+let attachedId = null; // short id of the session shown in the terminal
+let lostConnection = null; // short id whose view closed while it still runs
 
 function sendResize() {
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
   }
 }
-
 term.onData((data) => {
   if (socket && socket.readyState === WebSocket.OPEN) socket.send(encoder.encode(data));
 });
 term.onResize(sendResize);
-new ResizeObserver(() => fit.fit()).observe(document.getElementById("term"));
+new ResizeObserver(() => { if (!$("term").hidden) fit.fit(); }).observe($("term"));
 
 function closeSocket() {
   if (socket) {
@@ -53,68 +49,38 @@ function closeSocket() {
     socket.close();
     socket = null;
   }
+  attachedId = null;
 }
 
-// select shows a session in the pane. A running one is attached. An ended
-// one is only shown as ended: resuming it starts its process again, so that
-// takes the Resume button.
-function select(session) {
-  if (!ended(session)) return attach(session);
+function attach(worker) {
   closeSocket();
-  selectedId = session.id;
+  lostConnection = null;
+  attachedId = worker.id;
   term.reset();
-  setStatus(session.name + "  ·  " + session.state + ", not running. Resume continues its conversation.");
-  render(lastSessions);
-}
-
-function attach(session) {
-  closeSocket();
-  selectedId = session.id;
-  term.reset();
-  setStatus("Attaching to " + session.name + " …");
-  const ws = new WebSocket("ws://" + location.host + "/ws/attach?id=" + encodeURIComponent(session.id));
+  const ws = new WebSocket("ws://" + location.host + "/ws/attach?id=" + encodeURIComponent(worker.id));
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => {
-    setStatus(session.name + "  ·  " + session.cwd);
-    sendResize();
-    term.focus();
-  };
+  ws.onopen = () => { sendResize(); term.focus(); };
   ws.onmessage = (e) => term.write(new Uint8Array(e.data));
-  ws.onerror = () => setStatus("Connection to " + session.name + " failed. See the server log.", true);
   ws.onclose = async (e) => {
     if (socket !== ws) return;
     socket = null;
+    attachedId = null;
+    // "session ended" is expected. Anything else while the session still
+    // runs is a lost connection and offers Reconnect.
+    if (e.reason !== "session ended") lostConnection = worker.id;
     await refresh();
-    const now = lastSessions.find((s) => s.id === session.id);
-    if (selectedId !== session.id) return;
-    if (!now) {
-      selectedId = null;
-      term.reset();
-      setStatus(session.name + " is no longer listed.");
-    } else if (ended(now)) {
-      select(now);
-    } else if (e.reason === "detached") {
-      // Exiting from inside should have ended the session; the server could
-      // not stop it.
-      term.reset();
-      setStatus(session.name + " was exited but could not be stopped and is still running. See the server log.", true);
-    } else {
-      setStatus("Connection to " + session.name + " closed" + (e.reason ? ": " + e.reason : "") + ". The session is still running; use Reconnect.", true);
-    }
-    render(lastSessions);
   };
   socket = ws;
-  render(lastSessions);
 }
 
 // Images dropped on or pasted into the page are stored by the server; the
 // stored path is then typed into the session, as a terminal does on a drop.
 async function sendImages(files) {
   const images = [...files].filter((f) => f.type.startsWith("image/"));
-  if (images.length === 0) return false;
+  if (images.length === 0) return;
   if (!socket || socket.readyState !== WebSocket.OPEN) {
-    setStatus("Select a session before adding an image.", true);
-    return true;
+    setStatus("Select a running session before adding an image.", true);
+    return;
   }
   for (const file of images) {
     try {
@@ -127,9 +93,7 @@ async function sendImages(files) {
     }
   }
   term.focus();
-  return true;
 }
-
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => {
   e.preventDefault();
@@ -144,140 +108,610 @@ window.addEventListener("paste", (e) => {
   }
 }, true);
 
-// The list's width is set by dragging the divider and kept per browser.
-const divider = document.getElementById("divider");
+// ------------------------------------------------------------- list width
+
 const WIDTH_KEY = "khodam.sideWidth";
 function setSideWidth(px) {
-  const width = Math.max(160, Math.min(px, window.innerWidth - 320));
+  const width = Math.max(160, Math.min(px, window.innerWidth - 700));
   document.body.style.setProperty("--side", width + "px");
   return width;
 }
 const savedWidth = Number(localStorage.getItem(WIDTH_KEY));
 if (savedWidth > 0) setSideWidth(savedWidth);
-divider.addEventListener("pointerdown", (e) => {
+$("divider").addEventListener("pointerdown", (e) => {
   e.preventDefault();
-  divider.setPointerCapture(e.pointerId);
+  $("divider").setPointerCapture(e.pointerId);
   const move = (ev) => localStorage.setItem(WIDTH_KEY, String(setSideWidth(ev.clientX)));
   const up = () => {
-    divider.removeEventListener("pointermove", move);
-    divider.removeEventListener("pointerup", up);
+    $("divider").removeEventListener("pointermove", move);
+    $("divider").removeEventListener("pointerup", up);
   };
-  divider.addEventListener("pointermove", move);
-  divider.addEventListener("pointerup", up);
+  $("divider").addEventListener("pointermove", move);
+  $("divider").addEventListener("pointerup", up);
 });
 
-let lastSessions = [];
-
-function group(title, sessions) {
-  if (sessions.length === 0) return;
-  const h = document.createElement("h2");
-  h.textContent = title + " (" + sessions.length + ")";
-  listEl.appendChild(h);
-  for (const s of sessions) {
-    const b = document.createElement("button");
-    b.textContent = s.name;
-    b.title = s.name;
-    if (s.state === "blocked") b.classList.add("need");
-    if (s.id && s.id === selectedId) b.classList.add("selected");
-    if (s.kind === "background") b.onclick = () => select(s);
-    else b.disabled = true;
-    listEl.appendChild(b);
-  }
-}
-
-function render(sessions) {
-  listEl.replaceChildren();
-  const bg = sessions.filter((s) => s.kind === "background");
-  group("NEEDS YOU", bg.filter((s) => s.state === "blocked"));
-  group("WORKING", bg.filter((s) => s.state === "working"));
-  group("IDLE", bg.filter((s) => s.state === "done" && !ended(s)));
-  group("STOPPED", bg.filter(ended));
-  group("UNTRACKED", sessions.filter((s) => s.kind !== "background"));
-  const current = bg.find((s) => s.id === selectedId);
-  // A session can end a moment after its view closed; keep the bar current.
-  if (current && ended(current) && !socket) {
-    setStatus(current.name + "  ·  " + current.state + ", not running. Resume continues its conversation.");
-  }
-  stopEl.hidden = !current || ended(current);
-  const connected = socket && socket.readyState <= WebSocket.OPEN;
-  resumeEl.hidden = !current || Boolean(connected);
-  resumeEl.textContent = current && ended(current) ? "Resume" : "Reconnect";
-  const need = bg.filter((s) => s.state === "blocked").length;
-  document.title = (need ? "(" + need + ") " : "") + "Khodam";
-}
-
-async function refresh() {
-  try {
-    const res = await fetch("/api/sessions");
-    if (!res.ok) throw new Error(await res.text());
-    lastSessions = await res.json();
-    render(lastSessions);
-  } catch (err) {
-    listEl.replaceChildren();
-    const h = document.createElement("h2");
-    h.textContent = "Cannot list sessions: " + err.message;
-    listEl.appendChild(h);
-  }
-}
+// ------------------------------------------------------------------ server
 
 async function post(url, body) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  if (res.status === 409) {
+    const data = await res.json();
+    const err = new Error(data.reasonRequired);
+    err.reasonRequired = data.reasonRequired;
+    throw err;
+  }
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
 
-stopEl.onclick = async () => {
-  const s = lastSessions.find((x) => x.id === selectedId);
-  if (!s || !window.confirm("Stop " + s.name + "? Its conversation is kept and attaching again resumes it.")) return;
+// askReason puts a trade-off question to the user. It resolves to the typed
+// reason, or null when the user cancels.
+function askReason(question) {
+  return new Promise((resolve) => {
+    const dialog = $("reasonDialog");
+    $("reasonQuestion").textContent = question;
+    $("reasonText").value = "";
+    const done = (value) => {
+      dialog.onclose = null;
+      $("reasonCancel").onclick = null;
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+    $("reasonCancel").onclick = () => done(null);
+    dialog.onclose = () => done(dialog.returnValue === "cancel" ? null : $("reasonText").value.trim() || null);
+    dialog.showModal();
+    $("reasonText").focus();
+  });
+}
+
+// postWithReason sends a request and, when the server says the action is a
+// trade-off, asks for the reason and sends it again.
+async function postWithReason(url, body) {
   try {
-    await post("/api/workers/" + encodeURIComponent(s.id) + "/stop");
-    setStatus("Stopped " + s.name);
-    await refresh();
+    return await post(url, body);
   } catch (err) {
-    setStatus("Not stopped: " + err.message, true);
-  }
-};
-
-resumeEl.onclick = () => {
-  const s = lastSessions.find((x) => x.id === selectedId);
-  if (s) attach(s);
-};
-
-const newForm = document.getElementById("new");
-const newError = document.getElementById("newError");
-newForm.onsubmit = async (e) => {
-  e.preventDefault();
-  newError.textContent = "";
-  try {
-    const { id } = await post("/api/workers", {
-      repo: document.getElementById("newRepo").value.trim(),
-      task: document.getElementById("newTask").value.trim(),
-      instruction: document.getElementById("newInstruction").value,
-    });
-    newForm.reset();
-    await refresh();
-    const started = lastSessions.find((s) => s.id === id);
-    if (started) attach(started);
-  } catch (err) {
-    newError.textContent = err.message;
-  }
-};
-
-async function loadRepos() {
-  const res = await fetch("/api/repos");
-  if (!res.ok) { newError.textContent = "Cannot list repositories: " + (await res.text()); return; }
-  const list = document.getElementById("repos");
-  for (const repo of await res.json()) {
-    const o = document.createElement("option");
-    o.value = repo;
-    list.appendChild(o);
+    if (!err.reasonRequired) throw err;
+    const reason = await askReason(err.reasonRequired);
+    if (reason === null) return null;
+    return post(url, { ...body, reason });
   }
 }
 
-loadRepos();
+// ------------------------------------------------------------------- state
+
+let board = null;
+let selected = "coordinator"; // "coordinator" | "item:<id>" | "session:<sessionId>"
+let detail = null; // detail of the selected item
+let creating = false;
+let adopting = false;
+const collapsed = { PARKED: true };
+const closedSystems = {};
+
+function setStatus(text, isError) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", Boolean(isError));
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function shortDate(iso) {
+  const [, m, d] = iso.slice(0, 10).split("-").map(Number);
+  return d + " " + MONTHS[m - 1];
+}
+function clock(iso) { return iso.slice(11, 16); }
+function label(value) { return value.charAt(0).toUpperCase() + value.slice(1).replace(/-/g, " "); }
+
+function workerText(worker) {
+  if (!worker) return "no session";
+  if (!worker.running) return "stopped; its conversation is kept";
+  if (worker.status === "waiting" || worker.state === "blocked") return "waiting on you" + (worker.waitingFor ? ": " + worker.waitingFor : "");
+  if (worker.state === "working" || worker.status === "busy") return "working";
+  return "idle, waiting for the next instruction";
+}
+
+function selection() {
+  if (!board) return { kind: "none" };
+  if (selected === "coordinator") return { kind: "coordinator", worker: board.coordinator, name: board.coordinatorName };
+  if (selected.startsWith("item:")) {
+    const row = board.items.find((r) => r.id === selected.slice(5));
+    if (row) return { kind: "item", row, worker: row.worker, name: row.name };
+  }
+  if (selected.startsWith("session:")) {
+    const worker = board.untracked.find((w) => w.sessionId === selected.slice(8));
+    if (worker) return { kind: "session", worker, name: worker.name };
+  }
+  selected = "coordinator";
+  return selection();
+}
+
+function select(key) {
+  selected = key;
+  creating = false;
+  adopting = false;
+  detail = null;
+  lostConnection = null;
+  refresh();
+}
+
+// -------------------------------------------------------------------- list
+
+function listRow(key, name, opts) {
+  const r = el("div", "row" + (opts.child ? " child" : "") + (opts.need ? " need" : "") + (opts.draft ? " draft" : "") +
+    (opts.fade ? " fade" + opts.fade : "") + (opts.pin ? " pin" : "") + (key === selected ? " selected" : ""));
+  r.title = name + (opts.draft ? " (draft: confirm weight and value)" : "");
+  r.dataset.key = key;
+  r.appendChild(el("span", "name", (opts.prefix || "") + name));
+  const meta = el("span", "meta" + (opts.bars ? " bars" : ""), opts.meta || "");
+  if (opts.metaTitle) meta.title = opts.metaTitle;
+  r.appendChild(meta);
+  r.onclick = () => {
+    if (opts.system && key === selected) closedSystems[opts.system] = !closedSystems[opts.system];
+    select(key);
+  };
+  return r;
+}
+
+function itemRow(row, child) {
+  const opts = { child, need: row.needsYou, draft: row.draft, fade: row.fade };
+  if (row.state === "waiting") {
+    opts.meta = row.waitingDays + " d";
+    opts.metaTitle = "days since last contact";
+  } else if (row.load > 0) {
+    opts.meta = "▮".repeat(row.load);
+    opts.bars = true;
+    opts.metaTitle = row.kind === "system" ? "load " + row.load : row.weight + " (load " + row.load + ")";
+  }
+  if (row.kind === "system") {
+    opts.system = row.id;
+    opts.prefix = closedSystems[row.id] ? "▸ " : "▾ ";
+  }
+  return listRow("item:" + row.id, row.name, opts);
+}
+
+function renderList() {
+  const list = $("list");
+  const scroll = list.scrollTop;
+  list.replaceChildren();
+  const c = board.coordinator;
+  list.appendChild(listRow("coordinator", "Coordinator", { pin: true, need: c && c.running && (c.status === "waiting" || c.state === "blocked") }));
+
+  const top = board.items.filter((r) => !r.system);
+  const groups = [
+    ["NEEDS YOU", top.filter((r) => r.state === "active" && r.needsYou && r.kind !== "system")],
+    ["ACTIVE", top.filter((r) => r.state === "active" && !(r.needsYou && r.kind !== "system"))],
+    ["WAITING", top.filter((r) => r.state === "waiting")],
+    ["PARKED", top.filter((r) => r.state === "parked")],
+  ];
+  for (const [title, rows] of groups) {
+    if (rows.length === 0 && title === "NEEDS YOU") continue;
+    const h = el("h2", "toggle", (collapsed[title] ? "▸ " : "") + title + " (" + rows.length + ")");
+    h.onclick = () => { collapsed[title] = !collapsed[title]; renderList(); };
+    list.appendChild(h);
+    if (collapsed[title]) continue;
+    for (const row of rows) {
+      list.appendChild(itemRow(row, false));
+      if (row.kind === "system" && !closedSystems[row.id]) {
+        for (const member of board.items.filter((r) => r.system === row.id)) list.appendChild(itemRow(member, true));
+      }
+    }
+  }
+  if (board.untracked.length > 0) {
+    const h = el("h2", "toggle", (collapsed.UNTRACKED ? "▸ " : "") + "UNTRACKED (" + board.untracked.length + ")");
+    h.onclick = () => { collapsed.UNTRACKED = !collapsed.UNTRACKED; renderList(); };
+    list.appendChild(h);
+    if (!collapsed.UNTRACKED) {
+      for (const w of board.untracked) {
+        list.appendChild(listRow("session:" + w.sessionId, w.name, { fade: w.running ? 0 : 3, need: w.running && (w.status === "waiting" || w.state === "blocked") }));
+      }
+    }
+  }
+  list.scrollTop = scroll;
+}
+
+// --------------------------------------------------------------------- top
+
+function renderTop() {
+  const load = $("load");
+  load.className = board.load >= board.limit ? "full" : board.load >= 5 ? "stretch" : "calm";
+  load.replaceChildren(document.createTextNode("Load " + board.load + "/" + board.limit + " "));
+  const bars = el("span", "bars", "▮".repeat(Math.min(board.load, board.limit)));
+  bars.appendChild(el("span", "empty", "▮".repeat(Math.max(0, board.limit - board.load))));
+  load.appendChild(bars);
+
+  const d = board.nextDeadline;
+  $("deadline").replaceChildren();
+  if (d) {
+    $("deadline").appendChild(document.createTextNode("Next deadline: "));
+    const when = d.days < 0 ? Math.abs(d.days) + " d overdue" : d.days + " d";
+    $("deadline").appendChild(el("span", d.days <= 14 ? "due" : "", d.name + ", " + shortDate(d.date) + " (" + when + ")"));
+  } else {
+    $("deadline").appendChild(el("span", "dim", "No hard deadline on any open item"));
+  }
+
+  const flags = $("flags");
+  flags.replaceChildren();
+  for (const f of board.flags) {
+    const strip = el("div", "flag");
+    strip.dataset.flag = f.id;
+    strip.appendChild(el("span", "", f.text));
+    const b = el("button", "", "Dismiss");
+    b.onclick = async () => {
+      try { await post("/api/flags/" + f.id + "/dismiss"); } catch (err) { setStatus("Flag not dismissed: " + err.message, true); }
+      refresh();
+    };
+    strip.appendChild(b);
+    flags.appendChild(strip);
+  }
+
+  const problems = $("problems");
+  problems.hidden = board.problems.length === 0;
+  problems.textContent = board.problems.map((p) => "Problem: " + p).join("\n");
+
+  const need = board.items.filter((r) => r.needsYou && r.kind !== "system").length +
+    (board.coordinator && board.coordinator.running && board.coordinator.status === "waiting" ? 1 : 0);
+  document.title = (need ? "(" + need + ") " : "") + "Khodam";
+}
+
+// ------------------------------------------------------------------ centre
+
+function showTerminal(show) {
+  $("term").hidden = !show;
+  $("note").hidden = show;
+  if (show) fit.fit();
+}
+
+function button(text, onclick) {
+  const b = el("button", "", text);
+  b.onclick = onclick;
+  return b;
+}
+
+async function act(what, fn) {
+  try {
+    const result = await fn();
+    await refresh();
+    return result;
+  } catch (err) {
+    setStatus(what + " failed: " + err.message, true);
+    return null;
+  }
+}
+
+function noteSection(note, title, text) {
+  note.appendChild(el("h3", "", title));
+  note.appendChild(el("div", "", text));
+}
+
+function renderCentre() {
+  const sel = selection();
+  const worker = sel.worker;
+  const buttons = $("barButtons");
+  buttons.replaceChildren();
+  const live = worker && worker.running && worker.attachable;
+
+  if (live && lostConnection !== worker.id) {
+    if (attachedId !== worker.id) attach(worker);
+    showTerminal(true);
+    setStatus(sel.name + "  ·  " + workerText(worker));
+    buttons.appendChild(button("Stop worker", () => {
+      if (!window.confirm("Stop " + sel.name + "? Its conversation is kept and Resume continues it.")) return;
+      act("Stop", () => post("/api/sessions/" + worker.id + "/stop"));
+    }));
+    return;
+  }
+
+  closeSocket();
+  showTerminal(false);
+  const note = $("note");
+  note.replaceChildren();
+
+  if (live) {
+    setStatus("The view of " + sel.name + " closed while it is still running.", true);
+    buttons.appendChild(button("Reconnect", () => { lostConnection = null; refresh(); }));
+    note.appendChild(el("div", "dim", "The session is still running. Reconnect shows it again."));
+    return;
+  }
+
+  if (worker && worker.attachable) {
+    setStatus(sel.name + "  ·  " + workerText(worker));
+    buttons.appendChild(button("Resume", () => { lostConnection = null; attach(worker); showTerminal(true); setTimeout(refresh, 1500); }));
+  } else if (worker) {
+    setStatus(sel.name + "  ·  " + (worker.running ? "running in another terminal, not shown here" : "ended"));
+  } else {
+    setStatus(sel.name + "  ·  no session");
+  }
+
+  if (sel.kind === "coordinator") {
+    note.appendChild(el("div", "dim", worker
+      ? "The coordinator session is not running. Resume continues its conversation."
+      : "The coordinator session has not started yet. The server starts it; see the server log if this stays."));
+    return;
+  }
+  if (sel.kind === "session") {
+    note.appendChild(el("div", "dim", worker.running
+      ? "This session was started by hand in another terminal. It is not tracked: no item, not counted in the load."
+      : "An ended session that belongs to no item."));
+    return;
+  }
+
+  const row = sel.row;
+  if (row.kind === "system") {
+    const members = board.items.filter((r) => r.system === row.id);
+    noteSection(note, "MEMBERS", members.length
+      ? members.map((m) => m.name.padEnd(34) + " " + m.state.padEnd(8) + " " + workerText(m.worker)).join("\n")
+      : "No items belong to this system yet.");
+    note.appendChild(el("div", "dim", "\nSelect a member in the list to bring its session here."));
+  }
+  if (detail && detail.item.id === row.id) {
+    if (detail.note) noteSection(note, "HANDOFF NOTE", detail.note.trim());
+    if (detail.lastReply) noteSection(note, "WORKER'S LAST REPLY", detail.lastReply);
+  }
+  if (row.state === "active" && row.repo && !worker) {
+    note.appendChild(el("h3", "", "START ITS WORKER"));
+    const form = el("form");
+    const text = el("textarea");
+    text.placeholder = "first instruction";
+    text.required = true;
+    text.id = "startInstruction";
+    const error = el("div", "formError");
+    form.appendChild(text);
+    form.appendChild(el("button", "", "Start worker"));
+    form.appendChild(error);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await post("/api/items/" + row.id + "/start", { instruction: text.value });
+        await refresh();
+      } catch (err) { error.textContent = err.message; }
+    };
+    note.appendChild(form);
+  }
+  if (note.childElementCount === 0) note.appendChild(el("div", "dim", "This item has no running session."));
+}
+
+// ------------------------------------------------------------------- right
+
+function field(dl, k, v, cls) {
+  dl.appendChild(el("dt", "", k));
+  dl.appendChild(el("dd", cls || "", v));
+}
+
+function lines(rec, title, rows) {
+  rec.appendChild(el("h2", "", title));
+  if (rows.length === 0) rec.appendChild(el("div", "dim", "—"));
+  for (const r of rows) {
+    const l = el("div", "line");
+    l.appendChild(el("span", "when", r.when));
+    l.appendChild(el("span", "what" + (r.cls ? " " + r.cls : ""), r.what));
+    if (r.undo) l.appendChild(r.undo);
+    rec.appendChild(l);
+  }
+}
+
+function renderOverview(rec) {
+  rec.appendChild(el("h1", "", "Overview"));
+  lines(rec, "DEADLINES, NEXT 14 DAYS", board.deadlines.map((d) => ({
+    when: shortDate(d.date), what: d.name + " (" + d.hardness + ")", cls: d.hardness === "hard" ? "due" : "",
+  })));
+  const waiting = board.items.filter((r) => r.state === "waiting").sort((a, b) => b.waitingDays - a.waitingDays);
+  lines(rec, "WAITING ON OTHERS", waiting.map((r) => ({ when: r.waitingDays + " d", what: r.name + "  ·  " + r.waiting.on })));
+  lines(rec, "FILED TODAY", board.filed.map((f) => {
+    const undo = f.subject.startsWith("undo ") ? null : el("button", "undo", "↶");
+    if (undo) {
+      undo.title = "Undo this filing";
+      undo.onclick = () => {
+        if (!window.confirm("Undo: " + f.subject + "?")) return;
+        act("Undo", () => post("/api/filed/" + f.hash + "/undo"));
+      };
+    }
+    return { when: clock(f.time), what: f.subject, undo };
+  }));
+}
+
+function fieldsForm(spec, submitText, onSubmit, onCancel) {
+  const form = el("form", "fields");
+  const inputs = {};
+  for (const f of spec) {
+    form.appendChild(el("label", "", f.label));
+    let input;
+    if (f.type === "choice") {
+      input = el("div", "choice");
+      for (const option of f.options) {
+        const l = el("label");
+        const radio = el("input");
+        radio.type = "radio";
+        radio.name = f.name;
+        radio.value = option;
+        l.appendChild(radio);
+        l.appendChild(document.createTextNode(" " + option));
+        input.appendChild(l);
+      }
+      inputs[f.name] = { get value() { const c = form.querySelector("input[name=" + f.name + "]:checked"); return c ? c.value : ""; } };
+    } else if (f.type === "select") {
+      input = el("select");
+      input.appendChild(new Option("— choose —", ""));
+      for (const [value, text] of f.options) input.appendChild(new Option(text, value));
+      inputs[f.name] = input;
+    } else if (f.type === "textarea") {
+      input = el("textarea");
+      inputs[f.name] = input;
+    } else {
+      input = el("input");
+      input.type = "text";
+      if (f.list) input.setAttribute("list", f.list);
+      input.autocomplete = "off";
+      inputs[f.name] = input;
+    }
+    if (f.placeholder) input.placeholder = f.placeholder;
+    if (f.value) input.value = f.value;
+    input.id = "f-" + f.name;
+    form.appendChild(input);
+  }
+  const actions = el("div", "actions");
+  actions.appendChild(el("button", "", submitText));
+  const cancel = el("button", "", "Cancel");
+  cancel.type = "button";
+  cancel.onclick = onCancel;
+  actions.appendChild(cancel);
+  form.appendChild(actions);
+  const error = el("div", "formError");
+  form.appendChild(error);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    error.textContent = "";
+    const values = {};
+    for (const name of Object.keys(inputs)) values[name] = inputs[name].value.trim();
+    try { await onSubmit(values); } catch (err) { error.textContent = err.message; }
+  };
+  return form;
+}
+
+let repoList = null;
+async function loadRepos() {
+  if (repoList) return;
+  const res = await fetch("/api/repos");
+  if (!res.ok) return;
+  repoList = await res.json();
+  const list = el("datalist");
+  list.id = "repos";
+  for (const repo of repoList) list.appendChild(new Option(repo, repo));
+  document.body.appendChild(list);
+}
+
+function renderNewForm(rec) {
+  rec.appendChild(el("h1", "", "New item"));
+  loadRepos();
+  const systems = board.items.filter((r) => r.kind === "system").map((r) => [r.id, r.name]);
+  rec.appendChild(fieldsForm([
+    { name: "repo", label: "Repository", list: "repos", placeholder: "a repository under the workspace" },
+    { name: "task", label: "Task name", placeholder: "task-name" },
+    { name: "weight", label: "Weight", type: "choice", options: ["heavy", "light"] },
+    { name: "value", label: "Value", type: "select", options: board.values.map((v) => [v, label(v)]) },
+    { name: "dueDate", label: "Due date (optional)", placeholder: "YYYY-MM-DD" },
+    { name: "dueHardness", label: "If due: hard or soft", type: "choice", options: ["hard", "soft"] },
+    { name: "system", label: "Part of system (optional)", type: "select", options: systems },
+    { name: "instruction", label: "First instruction", type: "textarea", placeholder: "what the worker should begin with" },
+  ], "Start", async (v) => {
+    if (!v.repo || !v.task) throw new Error("Repository and task name are required.");
+    if (!v.weight) throw new Error("Choose a weight: heavy or light.");
+    if (!v.value) throw new Error("Choose a value.");
+    if (!v.instruction) throw new Error("A first instruction is required to start the worker.");
+    const item = await postWithReason("/api/items", { ...v, title: "", kind: "item", state: "active", waitingOn: "", reason: "", draft: false });
+    if (item === null) return;
+    creating = false;
+    selected = "item:" + item.id;
+    await refresh();
+  }, () => { creating = false; renderRecord(); }));
+  rec.appendChild(el("p", "dim", "\nCreates the item and starts its worker, named repository:task-name."));
+}
+
+function renderAdoptForm(rec, worker) {
+  rec.appendChild(el("h2", "", "ADOPT INTO AN ITEM"));
+  rec.appendChild(fieldsForm([
+    { name: "title", label: "Title", value: worker.name },
+    { name: "task", label: "Task name (optional, makes it repository:task)", placeholder: "task-name" },
+    { name: "weight", label: "Weight", type: "choice", options: ["heavy", "light"] },
+    { name: "value", label: "Value", type: "select", options: board.values.map((v) => [v, label(v)]) },
+  ], "Adopt", async (v) => {
+    if (!v.weight) throw new Error("Choose a weight: heavy or light.");
+    if (!v.value) throw new Error("Choose a value.");
+    const item = await postWithReason("/api/sessions/" + worker.sessionId + "/adopt",
+      { ...v, kind: "item", state: "active", dueDate: "", dueHardness: "", system: "", repo: "", waitingOn: "", instruction: "", reason: "", draft: false });
+    if (item === null) return;
+    adopting = false;
+    selected = "item:" + item.id;
+    await refresh();
+  }, () => { adopting = false; renderRecord(); }));
+}
+
+function renderRecord() {
+  const rec = $("record");
+  rec.replaceChildren();
+  $("newButton").textContent = creating ? "Close" : "+ New";
+  if (creating) return renderNewForm(rec);
+  const sel = selection();
+  if (sel.kind === "coordinator") return renderOverview(rec);
+
+  // Actions that change the item sit in the item's header. Stopping the
+  // worker is in the bar above its terminal, beside the worker's name.
+  const head = el("div", "itemHead");
+  head.appendChild(el("h1", "", sel.name));
+  rec.appendChild(head);
+
+  if (sel.kind === "session") {
+    const w = sel.worker;
+    head.appendChild(button("Adopt", () => { adopting = true; renderRecord(); }));
+    if (!w.running && w.attachable) {
+      head.appendChild(button("Remove", () => {
+        if (!window.confirm("Remove " + w.name + " from the list? Its conversation is kept by Claude Code.")) return;
+        act("Remove", () => post("/api/sessions/" + w.id + "/remove"));
+      }));
+    }
+    const dl = el("dl");
+    field(dl, "State", w.running ? "running, started by hand" : "ended");
+    field(dl, "Folder", w.cwd);
+    rec.appendChild(dl);
+    rec.appendChild(el("h2", "", "NOTE"));
+    rec.appendChild(el("p", "", "Not tracked: no item, no start or stop record, not counted in the load."));
+    if (adopting) renderAdoptForm(rec, w);
+    return;
+  }
+
+  const row = sel.row;
+  if (row.state === "active") {
+    head.appendChild(button("Park", () => act("Park", () => postWithReason("/api/items/" + row.id + "/park", {}))));
+  } else {
+    head.appendChild(button("Activate", () => act("Activate", () => postWithReason("/api/items/" + row.id + "/activate", {}))));
+  }
+  if (row.draft) rec.appendChild(el("div", "draftNote", "Draft: weight, value and state were guessed. Correct the item file or tell the coordinator."));
+  const dl = el("dl");
+  if (row.title !== row.name) field(dl, "Title", row.title);
+  field(dl, "State", row.state + (row.waiting ? ", on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)" : ""));
+  field(dl, "Value", label(row.value));
+  field(dl, "Weight", row.kind === "system" ? "load " + row.load + " (sum of its members)" : row.weight);
+  field(dl, "Due", row.due ? shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "none", row.due && row.due.hardness === "hard" ? "due" : "");
+  if (row.system) field(dl, "System", row.system);
+  if (row.repo) field(dl, "Repository", row.repo);
+  if (row.kind !== "system") field(dl, "Worker", workerText(row.worker));
+  rec.appendChild(dl);
+  if (detail && detail.item.id === row.id) {
+    if (detail.lastReply) {
+      rec.appendChild(el("h2", "", "LAST REPLY"));
+      rec.appendChild(el("p", "", detail.lastReply.length > 700 ? detail.lastReply.slice(0, 700) + " …" : detail.lastReply));
+    }
+    lines(rec, "LOG", detail.log.slice().reverse().map((e) => ({
+      when: shortDate(e.time), what: e.type + (e.text ? ": " + e.text : "") + (e.reason ? " (reason: " + e.reason + ")" : ""),
+    })));
+  }
+}
+
+$("newButton").onclick = () => { creating = !creating; adopting = false; renderRecord(); };
+
+// ------------------------------------------------------------------- cycle
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const res = await fetch("/api/board");
+    if (!res.ok) throw new Error(await res.text());
+    board = await res.json();
+    const sel = selection();
+    if (sel.kind === "item") {
+      const d = await fetch("/api/items/" + encodeURIComponent(sel.row.id));
+      detail = d.ok ? await d.json() : null;
+    }
+    renderTop();
+    renderList();
+    renderCentre();
+    // Leave a form the user is filling in alone.
+    if (!creating && !adopting) renderRecord();
+  } catch (err) {
+    setStatus("Cannot read the board: " + err.message, true);
+  } finally {
+    refreshing = false;
+  }
+}
+
 refresh();
 setInterval(refresh, 3000);

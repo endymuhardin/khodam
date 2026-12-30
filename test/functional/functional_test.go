@@ -1,0 +1,838 @@
+// Package functional runs the built khodam server against a stand-in for
+// the claude executable and exercises it over HTTP, WebSocket and its own
+// command-line client, the way the page and the coordinator do.
+package functional
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+var binDir string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "khodam-bin")
+	if err != nil {
+		panic(err)
+	}
+	binDir = dir
+	for out, pkg := range map[string]string{"khodam": "khodam/cmd/khodam", "claude": "khodam/test/fakeclaude"} {
+		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, out), pkg)
+		if msg, err := cmd.CombinedOutput(); err != nil {
+			panic(fmt.Sprintf("build %s: %v\n%s", pkg, err, msg))
+		}
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type env struct {
+	t         *testing.T
+	base      string
+	root      string
+	workspace string
+	data      string
+	home      string
+	environ   []string
+}
+
+func run(t *testing.T, dir string, name string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+	}
+	return string(out)
+}
+
+func gitRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, dir, "git", "init", "-q")
+	run(t, dir, "git", "config", "user.email", "test@example.invalid")
+	run(t, dir, "git", "config", "user.name", "Test")
+	run(t, dir, "git", "commit", "-q", "--allow-empty", "-m", "start")
+}
+
+// start brings up a server on a fresh workspace. prepare runs before the
+// server starts and may add files under the home directory.
+func start(t *testing.T, prepare func(e *env)) *env {
+	t.Helper()
+	root := t.TempDir()
+	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home")}
+	e.data = filepath.Join(e.workspace, "notes", "board")
+	gitRepo(t, filepath.Join(e.workspace, "notes"))
+	gitRepo(t, filepath.Join(e.workspace, "alpha"))
+	gitRepo(t, filepath.Join(e.workspace, "group", "beta"))
+	gitRepo(t, filepath.Join(e.workspace, "locked"))
+	for _, d := range []string{e.data, e.home, filepath.Join(root, "uploads")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(e.workspace, "locked", ".untrusted"), nil, 0o644)
+	instructions := filepath.Join(root, "coordinator.md")
+	os.WriteFile(instructions, []byte("coordinate\n"), 0o644)
+	if prepare != nil {
+		prepare(e)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	e.base = "http://" + addr
+	e.environ = append(os.Environ(), "HOME="+e.home, "PATH="+binDir+":"+os.Getenv("PATH"),
+		"FAKE_CLAUDE_STATE="+filepath.Join(root, "sessions.json"))
+
+	var log bytes.Buffer
+	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
+		"-uploads", filepath.Join(root, "uploads"), "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
+	cmd.Env = e.environ
+	cmd.Stdout, cmd.Stderr = &log, &log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		if t.Failed() {
+			t.Logf("server log:\n%s", log.String())
+		}
+	})
+	// Ready when the board answers and the coordinator has been started.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		res, err := http.Get(e.base + "/api/board")
+		if err == nil {
+			var b map[string]any
+			json.NewDecoder(res.Body).Decode(&b)
+			res.Body.Close()
+			if b["coordinator"] != nil {
+				return e
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("server did not become ready\n%s", log.String())
+	return nil
+}
+
+type m = map[string]any
+
+func (e *env) do(method, path, origin string, body any) (int, []byte) {
+	e.t.Helper()
+	var payload io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		payload = bytes.NewReader(data)
+	}
+	req, _ := http.NewRequest(method, e.base+path, payload)
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, _ := io.ReadAll(res.Body)
+	return res.StatusCode, out
+}
+
+func (e *env) post(path string, body any) (int, m) {
+	e.t.Helper()
+	if body == nil {
+		body = m{}
+	}
+	code, out := e.do("POST", path, e.base, body)
+	var v m
+	if json.Unmarshal(out, &v) != nil {
+		v = m{"text": strings.TrimSpace(string(out))}
+	}
+	return code, v
+}
+
+func (e *env) mustPost(path string, body any) m {
+	e.t.Helper()
+	code, v := e.post(path, body)
+	if code != 200 {
+		e.t.Fatalf("POST %s: %d %v", path, code, v)
+	}
+	return v
+}
+
+func (e *env) board() m {
+	e.t.Helper()
+	// The server keeps the session list for two seconds; state changed by
+	// the stand-in directly (not through the server) needs that to pass.
+	code, out := e.do("GET", "/api/board", "", nil)
+	if code != 200 {
+		e.t.Fatalf("board: %d %s", code, out)
+	}
+	var v m
+	json.Unmarshal(out, &v)
+	return v
+}
+
+func rows(b m, key string) []m {
+	var out []m
+	for _, r := range b[key].([]any) {
+		out = append(out, r.(m))
+	}
+	return out
+}
+
+func find(list []m, key, value string) m {
+	for _, r := range list {
+		if r[key] == value {
+			return r
+		}
+	}
+	return nil
+}
+
+func item(repo, task, weight string) m {
+	return m{"title": "", "kind": "item", "state": "active", "weight": weight, "value": "own-product", "repo": repo, "task": task,
+		"dueDate": "", "dueHardness": "", "system": "", "waitingOn": "", "instruction": "do " + task, "reason": "", "draft": false}
+}
+
+func with(base m, changes m) m {
+	for k, v := range changes {
+		base[k] = v
+	}
+	return base
+}
+
+func (e *env) gitLog() string {
+	return run(e.t, e.data, "git", "log", "--format=%s")
+}
+
+func TestCoordinatorIsStartedAndPinned(t *testing.T) {
+	e := start(t, nil)
+	b := e.board()
+	c := b["coordinator"].(m)
+	if c["name"] != "notes:coordinator" || c["running"] != true {
+		t.Fatalf("coordinator = %v", c)
+	}
+	if len(rows(b, "untracked")) != 0 || len(rows(b, "items")) != 0 {
+		t.Fatalf("a fresh board should hold only the coordinator: %v", b)
+	}
+	if b["load"].(float64) != 0 {
+		t.Fatalf("load = %v", b["load"])
+	}
+}
+
+func TestCreateItemStartsWorkerAndFilesIt(t *testing.T) {
+	e := start(t, nil)
+	it := e.mustPost("/api/items", with(item("group/beta", "api-work", "heavy"), m{"dueDate": "2031-03-01", "dueHardness": "hard"}))
+	if it["id"] != "beta-api-work" || it["session_id"] == "" {
+		t.Fatalf("item = %v", it)
+	}
+	if _, err := os.Stat(filepath.Join(e.data, "items", "beta-api-work.json")); err != nil {
+		t.Fatal(err)
+	}
+	if log := e.gitLog(); !strings.Contains(log, "khodam: new item beta-api-work") {
+		t.Fatalf("no commit for the new item:\n%s", log)
+	}
+	b := e.board()
+	row := find(rows(b, "items"), "id", "beta-api-work")
+	if row == nil || row["name"] != "beta:api-work" || row["load"].(float64) != 2 {
+		t.Fatalf("row = %v", row)
+	}
+	w := row["worker"].(m)
+	if w["running"] != true || !strings.HasSuffix(w["cwd"].(string), "group/beta") {
+		t.Fatalf("worker = %v", w)
+	}
+	if b["load"].(float64) != 2 {
+		t.Fatalf("load = %v", b["load"])
+	}
+	if d := b["nextDeadline"].(m); d["id"] != "beta-api-work" || d["date"] != "2031-03-01" {
+		t.Fatalf("nextDeadline = %v", d)
+	}
+	if len(rows(b, "filed")) == 0 {
+		t.Fatal("the filing is missing from today's feed")
+	}
+	// The item's detail carries the worker's last reply.
+	code, out := e.do("GET", "/api/items/beta-api-work", "", nil)
+	if code != 200 || !strings.Contains(string(out), "Reply to: do api-work") {
+		t.Fatalf("detail: %d %s", code, out)
+	}
+}
+
+func TestInvalidItemsAreRefusedWithTheReason(t *testing.T) {
+	e := start(t, nil)
+	cases := []struct {
+		name string
+		body m
+		want string
+	}{
+		{"no weight", with(item("alpha", "a", ""), nil), "invalid weight"},
+		{"unknown value", with(item("alpha", "a", "light"), m{"value": "fun"}), "invalid value"},
+		{"bad task", with(item("alpha", "Bad Task", "light"), nil), "invalid task"},
+		{"bad date", with(item("alpha", "a", "light"), m{"dueDate": "next week", "dueHardness": "hard"}), "invalid due date"},
+		{"date without hardness", with(item("alpha", "a", "light"), m{"dueDate": "2031-01-01"}), "invalid due hardness"},
+		{"outside the workspace", with(item("../elsewhere", "a", "light"), nil), ""},
+		{"not a repository", with(item("group", "a", "light"), nil), ""},
+		{"untrusted folder", with(item("locked", "a", "light"), nil), "Workspace not trusted"},
+		{"instruction read as option", with(item("alpha", "a", "light"), m{"instruction": "--dangerous"}), ""},
+		{"waiting on nobody", with(item("alpha", "a", "light"), m{"state": "waiting", "instruction": ""}), "waiting item names"},
+	}
+	for _, c := range cases {
+		code, v := e.post("/api/items", c.body)
+		if code != 422 {
+			t.Errorf("%s: status %d, want 422 (%v)", c.name, code, v)
+		}
+		if !strings.Contains(fmt.Sprint(v["text"]), c.want) {
+			t.Errorf("%s: message %q does not mention %q", c.name, v["text"], c.want)
+		}
+	}
+	if n := len(rows(e.board(), "items")); n != 0 {
+		t.Fatalf("%d items were created by refused requests", n)
+	}
+	files, _ := filepath.Glob(filepath.Join(e.data, "items", "*.json"))
+	if len(files) != 0 {
+		t.Fatalf("files left behind: %v", files)
+	}
+	// Unknown fields are refused, not ignored.
+	if code, _ := e.post("/api/items", with(item("alpha", "a", "light"), m{"colour": "red"})); code != 400 {
+		t.Fatalf("unknown field: status %d, want 400", code)
+	}
+	e.mustPost("/api/items", item("alpha", "a", "light"))
+	if code, v := e.post("/api/items", item("alpha", "a", "light")); code != 422 || !strings.Contains(fmt.Sprint(v["text"]), "already exists") {
+		t.Fatalf("duplicate: %d %v", code, v)
+	}
+}
+
+func TestRequestsFromAnotherOriginAreRefused(t *testing.T) {
+	e := start(t, nil)
+	for _, path := range []string{"/api/items", "/api/items/x/park", "/api/sessions/abcd1234/stop", "/api/flags/load/dismiss", "/api/filed/abc/undo", "/api/uploads"} {
+		if code, _ := e.do("POST", path, "http://evil.example", item("alpha", "a", "light")); code != 403 {
+			t.Errorf("%s from another origin: status %d, want 403", path, code)
+		}
+		if code, _ := e.do("POST", path, "", item("alpha", "a", "light")); code != 403 {
+			t.Errorf("%s without an origin: status %d, want 403", path, code)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := e.board()["coordinator"].(m)["id"].(string)
+	_, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(e.base, "http")+"/ws/attach?id="+id,
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"http://evil.example"}}})
+	if err == nil || res == nil || res.StatusCode != 403 {
+		t.Fatalf("terminal from another origin was not refused: %v", err)
+	}
+}
+
+func TestLoadLimitAsksForAReasonAndRaisesTheFlag(t *testing.T) {
+	e := start(t, nil)
+	for _, task := range []string{"one", "two", "three"} {
+		e.mustPost("/api/items", item("alpha", task, "heavy"))
+	}
+	e.mustPost("/api/items", item("alpha", "small", "light")) // load 7
+	if flags := rows(e.board(), "flags"); len(flags) != 0 {
+		t.Fatalf("flag raised below the limit: %v", flags)
+	}
+	code, v := e.post("/api/items", item("alpha", "four", "light"))
+	if code != 409 || !strings.Contains(fmt.Sprint(v["reasonRequired"]), "load to 8 of 8") {
+		t.Fatalf("reaching the limit without a reason: %d %v", code, v)
+	}
+	if find(rows(e.board(), "items"), "id", "alpha-four") != nil {
+		t.Fatal("the item was created although the reason was missing")
+	}
+	e.mustPost("/api/items", with(item("alpha", "four", "light"), m{"reason": "client escalation, three is paused tomorrow"}))
+	log, _ := os.ReadFile(filepath.Join(e.data, "log", "priority.jsonl"))
+	if !strings.Contains(string(log), `"reason":"client escalation, three is paused tomorrow","load_before":7,"load_after":8`) {
+		t.Fatalf("priority log lacks the reason:\n%s", log)
+	}
+
+	b := e.board()
+	if b["load"].(float64) != 8 || find(rows(b, "flags"), "id", "load") == nil {
+		t.Fatalf("load %v flags %v", b["load"], b["flags"])
+	}
+	// Dismissed once, it stays away while the load stays at the limit.
+	e.mustPost("/api/flags/load/dismiss", nil)
+	if flags := rows(e.board(), "flags"); len(flags) != 0 {
+		t.Fatalf("dismissed flag is shown again: %v", flags)
+	}
+	// Below the limit and back at it: raised again.
+	e.mustPost("/api/items/alpha-four/park", nil)
+	if b := e.board(); b["load"].(float64) != 7 || len(rows(b, "flags")) != 0 {
+		t.Fatalf("after parking: load %v flags %v", b["load"], b["flags"])
+	}
+	if code, _ := e.post("/api/items/alpha-four/activate", nil); code != 409 {
+		t.Fatalf("activating to the limit without a reason: %d", code)
+	}
+	e.mustPost("/api/items/alpha-four/activate", m{"reason": "needed today"})
+	if find(rows(e.board(), "flags"), "id", "load") == nil {
+		t.Fatal("flag not raised again after the load came back to the limit")
+	}
+}
+
+func TestParkStopsTheWorkerAndKeepsAHandoffNote(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "report", "light"), m{"dueDate": "2031-05-05", "dueHardness": "hard"}))
+	code, v := e.post("/api/items/alpha-report/park", nil)
+	if code != 409 || !strings.Contains(fmt.Sprint(v["reasonRequired"]), "hard deadline on 2031-05-05") {
+		t.Fatalf("parking a hard deadline without a reason: %d %v", code, v)
+	}
+	e.mustPost("/api/items/alpha-report/park", m{"reason": "blocked on data from finance"})
+
+	row := find(rows(e.board(), "items"), "id", "alpha-report")
+	if row["state"] != "parked" || row["load"].(float64) != 0 || row["worker"].(m)["running"] != false {
+		t.Fatalf("row = %v", row)
+	}
+	note, err := os.ReadFile(filepath.Join(e.data, "notes", "alpha-report.md"))
+	if err != nil || !strings.Contains(string(note), "Reply to: do report") {
+		t.Fatalf("handoff note: %v %q", err, note)
+	}
+	_, out := e.do("GET", "/api/items/alpha-report", "", nil)
+	if !strings.Contains(string(out), "blocked on data from finance") {
+		t.Fatalf("the reason is missing from the item's log: %s", out)
+	}
+	// A soft deadline parks without a question.
+	e.mustPost("/api/items", with(item("alpha", "tidy", "light"), m{"dueDate": "2031-05-05", "dueHardness": "soft"}))
+	e.mustPost("/api/items/alpha-tidy/park", nil)
+}
+
+func TestWaitingAndClosing(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", item("alpha", "quote", "light"))
+	if code, _ := e.post("/api/items/alpha-quote/wait", m{"on": ""}); code != 422 {
+		t.Fatalf("waiting on nobody: %d", code)
+	}
+	e.mustPost("/api/items/alpha-quote/wait", m{"on": "the client's procurement"})
+	row := find(rows(e.board(), "items"), "id", "alpha-quote")
+	if row["state"] != "waiting" || row["waitingDays"].(float64) != 0 || row["worker"].(m)["running"] != false {
+		t.Fatalf("row = %v", row)
+	}
+	if code, _ := e.post("/api/items/alpha-quote/close", m{"outcome": ""}); code != 422 {
+		t.Fatalf("closing without an outcome: %d", code)
+	}
+	e.mustPost("/api/items/alpha-quote/close", m{"outcome": "lost on price"})
+	b := e.board()
+	if find(rows(b, "items"), "id", "alpha-quote") != nil {
+		t.Fatal("a closed item is still on the board")
+	}
+	if len(rows(b, "untracked")) != 0 {
+		t.Fatalf("the closed item's session is listed as untracked: %v", b["untracked"])
+	}
+	data, _ := os.ReadFile(filepath.Join(e.data, "items", "alpha-quote.json"))
+	if !strings.Contains(string(data), `"state": "closed"`) {
+		t.Fatalf("the item file was not kept as closed: %s", data)
+	}
+	events, _ := os.ReadFile(filepath.Join(e.data, "log", "events.jsonl"))
+	if !strings.Contains(string(events), "lost on price") {
+		t.Fatalf("outcome not logged: %s", events)
+	}
+}
+
+func (e *env) claude(dir string, args ...string) string {
+	e.t.Helper()
+	cmd := exec.Command(filepath.Join(binDir, "claude"), args...)
+	cmd.Dir, cmd.Env = dir, e.environ
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		e.t.Fatalf("claude %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func (e *env) eventually(what string, ok func(b m) bool) m {
+	e.t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		b := e.board()
+		if ok(b) {
+			return b
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("never happened: %s\nboard: %v", what, b)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func TestSessionStartedByHandIsUntrackedUntilAdopted(t *testing.T) {
+	e := start(t, nil)
+	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "side quest", "look around")
+	b := e.eventually("session listed as untracked", func(b m) bool { return len(rows(b, "untracked")) == 1 })
+	if b["load"].(float64) != 0 {
+		t.Fatalf("an untracked session counts toward the load: %v", b["load"])
+	}
+	s := rows(b, "untracked")[0]
+	sid := s["sessionId"].(string)
+	body := m{"title": "", "kind": "item", "state": "active", "weight": "", "value": "personal", "task": "side-quest",
+		"dueDate": "", "dueHardness": "", "system": "", "repo": "", "waitingOn": "", "instruction": "", "reason": "", "draft": false}
+	if code, _ := e.post("/api/sessions/"+sid+"/adopt", body); code != 422 {
+		t.Fatalf("adopting without a weight: %d", code)
+	}
+	it := e.mustPost("/api/sessions/"+sid+"/adopt", with(body, m{"weight": "light"}))
+	if it["id"] != "alpha-side-quest" || it["repo"] != "alpha" {
+		t.Fatalf("adopted item = %v", it)
+	}
+	b = e.board()
+	row := find(rows(b, "items"), "id", "alpha-side-quest")
+	if len(rows(b, "untracked")) != 0 || row == nil || row["worker"].(m)["sessionId"] != sid || b["load"].(float64) != 1 {
+		t.Fatalf("after adoption: %v", b)
+	}
+
+	// An ended session that belongs to no item can be taken off the list;
+	// a running one cannot.
+	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "scratch", "try something")
+	b = e.eventually("second session listed", func(b m) bool { return len(rows(b, "untracked")) == 1 })
+	short := rows(b, "untracked")[0]["id"].(string)
+	if code, _ := e.post("/api/sessions/"+short+"/remove", nil); code != 422 {
+		t.Fatalf("removing a running session: %d", code)
+	}
+	e.mustPost("/api/sessions/"+short+"/stop", nil)
+	e.mustPost("/api/sessions/"+short+"/remove", nil)
+	if n := len(rows(e.board(), "untracked")); n != 0 {
+		t.Fatalf("%d untracked sessions after removal", n)
+	}
+}
+
+func TestWorkerStateShowsOnTheBoard(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "question", "light"), m{"instruction": "ASK which bank"}))
+	e.mustPost("/api/items", with(item("alpha", "stale", "light"), m{"instruction": "OLD3D look at it"}))
+	e.mustPost("/api/items", with(item("alpha", "busy", "light"), m{"instruction": "WORK on it"}))
+	b := e.board()
+	items := rows(b, "items")
+	if r := find(items, "id", "alpha-question"); r["needsYou"] != true || r["fade"].(float64) != 0 {
+		t.Fatalf("blocked worker: %v", r)
+	}
+	if r := find(items, "id", "alpha-stale"); r["needsYou"] != false || r["fade"].(float64) != 3 {
+		t.Fatalf("worker without input for three days: %v", r)
+	}
+	if r := find(items, "id", "alpha-busy"); r["needsYou"] != false || r["worker"].(m)["state"] != "working" {
+		t.Fatalf("working worker: %v", r)
+	}
+}
+
+func TestSystemLoadIsTheSumOfItsMembers(t *testing.T) {
+	e := start(t, nil)
+	sys := e.mustPost("/api/items", m{"title": "Payment stack", "kind": "system", "state": "active", "weight": "", "value": "own-product",
+		"repo": "", "task": "", "dueDate": "", "dueHardness": "", "system": "", "waitingOn": "", "instruction": "", "reason": "", "draft": false})
+	if sys["id"] != "payment-stack" {
+		t.Fatalf("system = %v", sys)
+	}
+	e.mustPost("/api/items", with(item("alpha", "gateway", "heavy"), m{"system": "payment-stack"}))
+	e.mustPost("/api/items", with(item("group/beta", "ledger", "light"), m{"system": "payment-stack"}))
+	if code, _ := e.post("/api/items", with(item("alpha", "orphan", "light"), m{"system": "no-such-system"})); code != 422 {
+		t.Fatalf("member of a missing system: %d", code)
+	}
+	b := e.board()
+	if r := find(rows(b, "items"), "id", "payment-stack"); r["load"].(float64) != 3 {
+		t.Fatalf("system row = %v", r)
+	}
+	if b["load"].(float64) != 3 {
+		t.Fatalf("total load = %v, the system must not be counted twice", b["load"])
+	}
+}
+
+func TestUndoRevertsAFiling(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "idea", "light"), m{"state": "parked", "instruction": ""}))
+	e.mustPost("/api/items", with(item("alpha", "keep", "light"), m{"state": "parked", "instruction": ""}))
+	filed := rows(e.board(), "filed")
+	first := find(filed, "subject", "new item alpha-idea")
+	if first == nil {
+		t.Fatalf("filed = %v", filed)
+	}
+	e.mustPost("/api/filed/"+first["hash"].(string)+"/undo", nil)
+	b := e.board()
+	if find(rows(b, "items"), "id", "alpha-idea") != nil || find(rows(b, "items"), "id", "alpha-keep") == nil {
+		t.Fatalf("after undo: %v", b["items"])
+	}
+	if find(rows(b, "filed"), "subject", "undo new item alpha-idea") == nil {
+		t.Fatalf("the undo is not in the feed: %v", b["filed"])
+	}
+	// Commits made by anything else are not undone through the page.
+	run(t, filepath.Join(e.workspace, "notes"), "git", "commit", "-q", "--allow-empty", "-m", "by hand")
+	hash := strings.TrimSpace(run(t, e.data, "git", "rev-parse", "HEAD"))
+	if code, v := e.post("/api/filed/"+hash+"/undo", nil); code != 422 || !strings.Contains(fmt.Sprint(v["text"]), "not made by khodam") {
+		t.Fatalf("undoing a foreign commit: %d %v", code, v)
+	}
+}
+
+func TestBrokenItemFileIsReportedNotGuessed(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "good", "light"), m{"state": "parked", "instruction": ""}))
+	os.WriteFile(filepath.Join(e.data, "items", "broken.json"), []byte(`{"id":"broken","title":"x","kind":"item","state":"active","value":"personal"`), 0o644)
+	os.WriteFile(filepath.Join(e.data, "items", "no-weight.json"),
+		[]byte(`{"id":"no-weight","title":"x","kind":"item","state":"active","value":"personal","created":"2031-01-01T00:00:00Z","updated":"2031-01-01T00:00:00Z"}`), 0o644)
+	os.WriteFile(filepath.Join(e.data, "items", "extra.json"),
+		[]byte(`{"id":"extra","title":"x","kind":"item","state":"parked","weight":"light","value":"personal","priority":1,"created":"2031-01-01T00:00:00Z","updated":"2031-01-01T00:00:00Z"}`), 0o644)
+	b := e.board()
+	problems := fmt.Sprint(b["problems"])
+	for _, want := range []string{"broken.json", "no-weight.json: invalid weight", `extra.json: json: unknown field "priority"`} {
+		if !strings.Contains(problems, want) {
+			t.Errorf("problems %q lack %q", problems, want)
+		}
+	}
+	items := rows(b, "items")
+	if len(items) != 1 || items[0]["id"] != "alpha-good" {
+		t.Fatalf("items = %v", items)
+	}
+	if b["load"].(float64) != 0 {
+		t.Fatalf("a broken file was counted in the load: %v", b["load"])
+	}
+}
+
+func lateEvenings(days ...int) func(e *env) {
+	return func(e *env) {
+		dir := filepath.Join(e.home, ".claude", "projects", "earlier")
+		os.MkdirAll(dir, 0o755)
+		var lines []string
+		for _, ago := range days {
+			day := time.Now().AddDate(0, 0, -ago)
+			at := time.Date(day.Year(), day.Month(), day.Day(), 21, 40, 0, 0, time.Local)
+			early := time.Date(day.Year(), day.Month(), day.Day(), 10, 0, 0, 0, time.Local)
+			for _, ts := range []time.Time{early, at} {
+				line, _ := json.Marshal(m{"type": "user", "timestamp": ts.UTC().Format(time.RFC3339Nano), "message": m{"role": "user", "content": "still at it"}})
+				lines = append(lines, string(line))
+			}
+		}
+		// Tool results and injected lines late at night are not the user typing.
+		day := time.Now().AddDate(0, 0, -6)
+		at := time.Date(day.Year(), day.Month(), day.Day(), 23, 0, 0, 0, time.Local).UTC().Format(time.RFC3339Nano)
+		tool, _ := json.Marshal(m{"type": "user", "timestamp": at, "message": m{"role": "user", "content": []m{{"type": "tool_result", "content": "ok"}}}})
+		meta, _ := json.Marshal(m{"type": "user", "isMeta": true, "timestamp": at, "message": m{"role": "user", "content": "injected"}})
+		lines = append(lines, string(tool), string(meta))
+		os.WriteFile(filepath.Join(dir, "11111111-2222-3333-4444-555555555555.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	}
+}
+
+func TestThreeLateEveningsInARowRaiseAFlagOnce(t *testing.T) {
+	e := start(t, lateEvenings(1, 2, 3))
+	// The sessions this test starts are dated now; run after 21:00, today
+	// extends the run by one.
+	want := "3 evenings in a row past 21:00"
+	if time.Now().Hour() >= 21 {
+		want = "4 evenings in a row past 21:00"
+	}
+	flag := find(rows(e.board(), "flags"), "id", "evenings")
+	if flag == nil || !strings.Contains(flag["text"].(string), want) {
+		t.Fatalf("flags = %v", e.board()["flags"])
+	}
+	e.mustPost("/api/flags/evenings/dismiss", nil)
+	if flags := rows(e.board(), "flags"); len(flags) != 0 {
+		t.Fatalf("dismissed flag shown again: %v", flags)
+	}
+	data, _ := os.ReadFile(filepath.Join(e.data, "flags.json"))
+	if !strings.Contains(string(data), time.Now().AddDate(0, 0, -3).Format("2006-01-02")) {
+		t.Fatalf("flags.json = %s", data)
+	}
+}
+
+func TestTwoLateEveningsOrABrokenRunRaiseNothing(t *testing.T) {
+	// Late on days 2, 3 and 5 is not three in a row, whether or not today
+	// counts; day 6 carries only tool output and injected text.
+	e := start(t, lateEvenings(2, 3, 5))
+	if code, v := e.post("/api/flags/evenings/dismiss", nil); code != 422 {
+		t.Fatalf("dismissing a flag that is not raised: %d %v", code, v)
+	}
+	if flags := rows(e.board(), "flags"); len(flags) != 0 {
+		t.Fatalf("flags = %v", flags)
+	}
+}
+
+func (e *env) attach(id string) (*websocket.Conn, context.Context) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	e.t.Cleanup(cancel)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(e.base, "http")+"/ws/attach?id="+id,
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {e.base}}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return conn, ctx
+}
+
+func readUntil(t *testing.T, ctx context.Context, conn *websocket.Conn, want string) {
+	t.Helper()
+	var seen strings.Builder
+	for !strings.Contains(seen.String(), want) {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("terminal closed before %q appeared: %v\nseen: %q", want, err, seen.String())
+		}
+		seen.Write(data)
+	}
+}
+
+func TestTerminalCarriesTheSessionAndExitEndsIt(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", item("alpha", "chat", "light"))
+	id := find(rows(e.board(), "items"), "id", "alpha-chat")["worker"].(m)["id"].(string)
+
+	conn, ctx := e.attach(id)
+	readUntil(t, ctx, conn, "FAKE SESSION alpha:chat")
+	conn.Write(ctx, websocket.MessageBinary, []byte("/ask\r"))
+	readUntil(t, ctx, conn, "Which one?")
+	e.eventually("the worker's question shows as needing the user", func(b m) bool {
+		return find(rows(b, "items"), "id", "alpha-chat")["needsYou"] == true
+	})
+	conn.Write(ctx, websocket.MessageBinary, []byte("the second\r"))
+	readUntil(t, ctx, conn, "You said: the second")
+	e.eventually("answered", func(b m) bool { return find(rows(b, "items"), "id", "alpha-chat")["needsYou"] == false })
+
+	// Closing the view leaves the session running.
+	conn.Close(websocket.StatusNormalClosure, "")
+	time.Sleep(500 * time.Millisecond)
+	if w := find(rows(e.board(), "items"), "id", "alpha-chat")["worker"].(m); w["running"] != true {
+		t.Fatalf("closing the view ended the session: %v", w)
+	}
+
+	// /exit ends it, as it does in a plain terminal.
+	conn, ctx = e.attach(id)
+	readUntil(t, ctx, conn, "FAKE SESSION alpha:chat")
+	conn.Write(ctx, websocket.MessageBinary, []byte("/exit\r"))
+	for {
+		if _, _, err := conn.Read(ctx); err != nil {
+			if websocket.CloseStatus(err) != websocket.StatusNormalClosure || !strings.Contains(err.Error(), "session ended") {
+				t.Fatalf("close after /exit: %v", err)
+			}
+			break
+		}
+	}
+	e.eventually("session ended after /exit", func(b m) bool {
+		return find(rows(b, "items"), "id", "alpha-chat")["worker"].(m)["running"] == false
+	})
+	// The item stays active; only its worker ended.
+	if r := find(rows(e.board(), "items"), "id", "alpha-chat"); r["state"] != "active" {
+		t.Fatalf("row = %v", r)
+	}
+
+	ctx2, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, res, err := websocket.Dial(ctx2, "ws"+strings.TrimPrefix(e.base, "http")+"/ws/attach?id=nothex!!",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {e.base}}}); err == nil || res.StatusCode != 400 {
+		t.Fatalf("a malformed session id was accepted")
+	}
+}
+
+func (e *env) cli(args ...string) (string, error) {
+	cmd := exec.Command(filepath.Join(binDir, "khodam"), append([]string{"-url", e.base}, args...)...)
+	cmd.Env = e.environ
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestCommandLineClientDrivesTheSameBoard(t *testing.T) {
+	e := start(t, nil)
+	out, err := e.cli("item", "create", "-kind", "item", "-state", "active", "-repo", "group/beta", "-task", "sync", "-weight", "heavy",
+		"-value", "paid-delivery", "-due", "2031-02-02", "-hardness", "hard", "-instruction", "start the sync work")
+	if err != nil || !strings.Contains(out, `"id": "beta-sync"`) {
+		t.Fatalf("create: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "create", "-kind", "item", "-state", "parked", "-title", "Renew the domain", "-weight", "light", "-value", "obligation"); err != nil {
+		t.Fatalf("create without a repository: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "create", "-kind", "item", "-state", "parked", "-title", "No value", "-weight", "light"); err == nil || !strings.Contains(out, "invalid value") {
+		t.Fatalf("a missing value was accepted: %s", out)
+	}
+	if out, err := e.cli("item", "park", "beta-sync"); err == nil || !strings.Contains(out, "a reason is required") {
+		t.Fatalf("park without a reason: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "park", "beta-sync", "-reason", "client moved the date"); err != nil {
+		t.Fatalf("park: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "note", "renew-the-domain", "-text", "registrar reminder arrives in March"); err != nil {
+		t.Fatalf("note: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "activate", "beta-sync"); err != nil {
+		t.Fatalf("activate: %v\n%s", err, out)
+	}
+	if out, err := e.cli("item", "start", "beta-sync", "-instruction", "continue from the handoff note"); err != nil {
+		t.Fatalf("start: %v\n%s", err, out)
+	}
+	out, err = e.cli("board")
+	if err != nil {
+		t.Fatalf("board: %v\n%s", err, out)
+	}
+	var b m
+	if json.Unmarshal([]byte(out), &b) != nil {
+		t.Fatalf("board output is not JSON: %s", out)
+	}
+	sync := find(rows(b, "items"), "id", "beta-sync")
+	if sync["state"] != "active" || sync["worker"].(m)["running"] != true {
+		t.Fatalf("beta-sync = %v", sync)
+	}
+	out, _ = e.cli("item", "show", "renew-the-domain")
+	if !strings.Contains(out, "registrar reminder arrives in March") {
+		t.Fatalf("show: %s", out)
+	}
+	if out, err := e.cli("session", "stop", sync["worker"].(m)["id"].(string)); err != nil {
+		t.Fatalf("session stop: %v\n%s", err, out)
+	}
+	if _, err := exec.Command(filepath.Join(binDir, "khodam"), "board").CombinedOutput(); err == nil {
+		t.Fatal("the client ran without -url")
+	}
+}
+
+func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
+	root := t.TempDir()
+	gitRepo(t, filepath.Join(root, "ws", "notes"))
+	os.MkdirAll(filepath.Join(root, "up"), 0o755)
+	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
+	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
+		"-uploads": filepath.Join(root, "up"), "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
+	try := func(change func(map[string]string)) string {
+		args := []string{"serve"}
+		set := map[string]string{}
+		for k, v := range full {
+			set[k] = v
+		}
+		change(set)
+		for k, v := range set {
+			args = append(args, k, v)
+		}
+		cmd := exec.Command(filepath.Join(binDir, "khodam"), args...)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		done := make(chan []byte, 1)
+		go func() { out, _ := cmd.CombinedOutput(); done <- out }()
+		select {
+		case out := <-done:
+			return string(out)
+		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			return "STARTED"
+		}
+	}
+	for flag := range full {
+		if out := try(func(s map[string]string) { delete(s, flag) }); !strings.Contains(out, flag+" is required") {
+			t.Errorf("without %s: %q", flag, out)
+		}
+	}
+	if out := try(func(s map[string]string) { s["-listen"] = "0.0.0.0:7070" }); !strings.Contains(out, "must be a loopback address") {
+		t.Errorf("non-loopback listen: %q", out)
+	}
+	if out := try(func(s map[string]string) { s["-data"] = filepath.Join(root, "up") }); !strings.Contains(out, "not inside a git repository") {
+		t.Errorf("data outside a repository: %q", out)
+	}
+	if out := try(func(s map[string]string) { s["-coordinator-repo"] = "missing" }); !strings.Contains(out, "is not a git repository under the workspace") {
+		t.Errorf("missing coordinator repository: %q", out)
+	}
+}
