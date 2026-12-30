@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>(1) Khodam — design mock</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --fg: #1a1a1a; --dim: #777; --line: #d5d5d5; --sel: #e8e8e8;
+          --need: #b45309; --heavy: #7c3aed; --due: #dc2626; --ok: #15803d; --flag-bg: #fef3c7; --flag-fg: #78350f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161616; --fg: #dcdcdc; --dim: #888; --line: #333; --sel: #2a2a2a;
+            --need: #f59e0b; --heavy: #a78bfa; --due: #f87171; --ok: #4ade80; --flag-bg: #3b2f0b; --flag-fg: #fde68a; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: grid; grid-template-rows: auto auto minmax(0, 1fr); background: var(--bg); color: var(--fg);
+         font: 13px/1.45 ui-monospace, Menlo, monospace; }
+  button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); padding: 1px 8px; cursor: pointer; }
+  button:hover { background: var(--sel); }
+  h2 { font-size: 11px; font-weight: normal; color: var(--dim); margin: 12px 10px 2px; letter-spacing: .04em; }
+
+  #top { display: flex; gap: 28px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+  #top .meter { display: inline-block; width: 96px; height: 8px; border: 1px solid var(--line); vertical-align: middle; margin-left: 6px; }
+  #top .meter i { display: block; height: 100%; background: var(--fg); }
+  #top .mock { margin-left: auto; color: var(--dim); }
+  .due { color: var(--due); }
+
+  #banner { display: flex; gap: 12px; align-items: center; padding: 4px 10px; background: var(--flag-bg); color: var(--flag-fg);
+            border-bottom: 1px solid var(--line); }
+  #banner span { flex: 1; }
+  #banner[hidden] { display: none; }
+
+  #body { display: grid; grid-template-columns: 270px minmax(0, 1fr) 320px; min-height: 0; }
+  #list { border-right: 1px solid var(--line); overflow-y: auto; padding-bottom: 10px; }
+  .row { display: flex; gap: 6px; padding: 2px 10px; cursor: pointer; white-space: nowrap; }
+  .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .row .meta { color: var(--dim); }
+  .row:hover { background: var(--sel); }
+  .row.selected { background: var(--sel); }
+  .row.child { padding-left: 26px; }
+  .row.need .name::before { content: "● "; color: var(--need); }
+  .row.heavy .tag { color: var(--heavy); }
+  .row.fade1 { opacity: .7; } .row.fade2 { opacity: .5; } .row.fade3 { opacity: .32; }
+  .pin { border-bottom: 1px solid var(--line); padding-top: 6px; padding-bottom: 6px; }
+  h2.toggle { cursor: pointer; }
+
+  #centre { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; }
+  #bar { display: flex; gap: 10px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); color: var(--dim); }
+  #bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pane { overflow-y: auto; padding: 10px 14px; white-space: pre-wrap; margin: 0; font: 15px/1.4 ui-monospace, Menlo, monospace; }
+  #pane.note { font-size: 13px; }
+  #pane .dim { color: var(--dim); } #pane .q { color: var(--need); } #pane .ok { color: var(--ok); }
+
+  #record { border-left: 1px solid var(--line); overflow-y: auto; padding: 8px 12px 14px; }
+  #record h1 { font-size: 13px; margin: 0 0 6px; }
+  #record h2 { margin: 14px 0 3px; }
+  #record dl { display: grid; grid-template-columns: 84px 1fr; gap: 1px 8px; margin: 0; }
+  #record dt { color: var(--dim); } #record dd { margin: 0; }
+  #record .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  #record p { margin: 0; }
+  #record .line { display: flex; gap: 8px; }
+  #record .line .when { color: var(--dim); min-width: 52px; }
+  #record .line .what { flex: 1; }
+  #record .undo { cursor: pointer; color: var(--dim); }
+</style>
+</head>
+<body>
+<div id="top">
+  <div>Load 7/8<span class="meter"><i style="width:87.5%"></i></span></div>
+  <div>Next deadline: <span class="due">tax reply, 14 Jan (15 d)</span></div>
+  <div class="mock">design mock · placeholder data · nothing here is live</div>
+</div>
+<div id="banner">
+  <span>Three evenings in a row past 21:00 (28, 29, 30 Dec).</span>
+  <button onclick="this.parentElement.hidden = true">Dismiss</button>
+</div>
+<div id="body">
+  <nav id="list"></nav>
+  <div id="centre">
+    <div id="bar"><span id="barText"></span><span id="barButtons" style="flex:none"></span></div>
+    <pre id="pane"></pre>
+  </div>
+  <aside id="record"></aside>
+</div>
+<script>
+"use strict";
+// Placeholder data only. In the app, each item is one JSON file and worker
+// states come from the runner's session list.
+const items = {
+  coordinator: { kind: "coordinator", name: "Coordinator" },
+
+  "hq:tax-reply": { group: "NEEDS YOU", name: "hq:tax-reply", weight: "heavy", value: "Obligation",
+    due: "14 Jan (hard)", clock: "counterparty", worker: "waiting on your answer for 12 min", need: true,
+    note: "Draft reply is complete except section 3. Needs a decision: cite the general ledger export or the bank statements as primary evidence.",
+    log: [["30 Dec", "activated; parked site:theme-refresh (reason: hard deadline 14 Jan)"], ["29 Dec", "letter received, filed"]],
+    pane: "session" },
+
+  "campus-payment": { group: "ACTIVE", kind: "system", name: "campus-payment", weight: "4", value: "Paid delivery",
+    due: "none", clock: "self", worker: "3 workers: 1 working, 2 idle",
+    note: "Coordinated deploy of reconciliation fix. Ledger bridge must be released before the gateway.",
+    log: [["30 Dec", "coordinator: release order agreed — bridge, then gateway"], ["27 Dec", "double-counting of interbank payments found"]],
+    children: ["gateway:reconciliation", "ledger:bridge", "deploy:staging"], pane: "system" },
+  "gateway:reconciliation": { child: true, name: "gateway:reconciliation", weight: "heavy", value: "Paid delivery",
+    due: "none", clock: "self", worker: "working (4 min)", note: "Fixing the reconciliation query that counts interbank payments twice.",
+    log: [["30 Dec", "started"]], pane: "session" },
+  "ledger:bridge": { child: true, name: "ledger:bridge", weight: "light", value: "Paid delivery", fade: 1,
+    due: "none", clock: "self", worker: "idle, last input 2 h ago", note: "Release candidate built. Waiting for the gateway fix before tagging.",
+    log: [["30 Dec", "release candidate built"]], pane: "session" },
+  "deploy:staging": { child: true, name: "deploy:staging", weight: "light", value: "Paid delivery", fade: 3,
+    due: "none", clock: "self", worker: "idle, last input 3 days ago", note: "Staging inventory updated. Nothing pending.",
+    log: [["27 Dec", "inventory updated"]], pane: "session" },
+  "site:post-draft": { group: "ACTIVE", name: "site:post-draft", weight: "light", value: "Personal",
+    due: "none", clock: "self", worker: "working (1 min)", note: "Two drafts on a worktree branch; one merged into local main.",
+    log: [["30 Dec", "started from the form"]], pane: "session" },
+
+  "client-a:phase-2-letter": { group: "WAITING", name: "client-a:phase-2-letter", weight: "light", value: "Paid delivery", days: 9,
+    due: "none", clock: "counterparty", worker: "no session", note: "Letter sent 21 Dec. Waiting for the countersigned copy.",
+    log: [["21 Dec", "letter sent"], ["18 Dec", "draft approved"]], pane: "note" },
+  "partner-b:hub-offer": { group: "WAITING", name: "partner-b:hub-offer", weight: "light", value: "Unpaid pursuit", days: 21,
+    due: "offer valid to 31 Jan", clock: "counterparty", worker: "no session", note: "Offer delivered after the meeting. Partner is waiting for their client's budget decision.",
+    log: [["9 Dec", "offer delivered"], ["8 Dec", "meeting"]], pane: "note" },
+  "notary:deed-amendment": { group: "WAITING", name: "notary:deed-amendment", weight: "light", value: "Obligation", days: 4,
+    due: "none", clock: "counterparty", worker: "no session", note: "Documents handed over. Notary to schedule signing.",
+    log: [["26 Dec", "documents handed over"]], pane: "note" },
+
+  "site:theme-refresh": { group: "PARKED", name: "site:theme-refresh", weight: "light", value: "Personal",
+    due: "none", clock: "self", worker: "session stopped; Activate resumes it",
+    note: "Stopped at the navigation partial. Open: mobile menu. Next: finish the header, then compare on a phone.",
+    log: [["30 Dec", "parked (reason: hard deadline on hq:tax-reply)"]], pane: "note" },
+  "learn:ledger-research": { group: "PARKED", name: "learn:ledger-research", weight: "heavy", value: "Capacity building",
+    due: "none", clock: "self", worker: "session stopped; Activate resumes it",
+    note: "Scenario C reproduced. Next: write up scenarios A–C before starting D.",
+    log: [["12 Dec", "parked (reason: delivery week)"]], pane: "note" },
+  "product:wallet-spec": { group: "PARKED", name: "product:wallet-spec", weight: "light", value: "Own product",
+    due: "none", clock: "self", worker: "no session", note: "Placeholder spec only. Build is triggered by a signed pilot.",
+    log: [["2 Nov", "parked (reason: no pilot yet)"]], pane: "note" },
+
+  "Thorough code review": { group: "UNTRACKED", name: "Thorough code review", untracked: true,
+    worker: "running, started by hand", note: "Not tracked: no item, no start or stop record, not counted in the load.", log: [], pane: "session" },
+  "Current folder next steps": { group: "UNTRACKED", name: "Current folder next steps", untracked: true, fade: 3,
+    worker: "ended 20 Oct", note: "Ended session that belongs to no item.", log: [], pane: "note" },
+};
+
+const groups = ["NEEDS YOU", "ACTIVE", "WAITING", "PARKED", "UNTRACKED"];
+const collapsed = { PARKED: true };
+const open = { "campus-payment": true };
+let selected = "coordinator";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+
+function row(key, it) {
+  const r = el("div", "row" + (it.child ? " child" : "") + (it.need ? " need" : "") + (it.weight === "heavy" ? " heavy" : "") +
+    (it.fade ? " fade" + it.fade : "") + (key === selected ? " selected" : ""));
+  r.title = it.name;
+  let label = it.name;
+  if (it.kind === "system") label = (open[key] ? "▾ " : "▸ ") + it.name;
+  r.appendChild(el("span", "name", label));
+  let meta = "";
+  if (it.days !== undefined) meta = it.days + " d";
+  else if (it.kind === "system") meta = "load " + it.weight;
+  else if (it.weight === "heavy") meta = "H";
+  const m = el("span", "meta tag", meta);
+  r.appendChild(m);
+  r.onclick = () => { if (it.kind === "system" && key === selected) open[key] = !open[key]; selected = key; render(); };
+  return r;
+}
+
+function renderList() {
+  const list = $("list");
+  list.replaceChildren();
+  const c = row("coordinator", items.coordinator);
+  c.classList.add("pin");
+  list.appendChild(c);
+  for (const g of groups) {
+    const keys = Object.keys(items).filter((k) => items[k].group === g);
+    const h = el("h2", "toggle", (collapsed[g] ? "▸ " : "") + g + " (" + keys.length + ")");
+    h.onclick = () => { collapsed[g] = !collapsed[g]; render(); };
+    list.appendChild(h);
+    if (collapsed[g]) continue;
+    for (const k of keys) {
+      list.appendChild(row(k, items[k]));
+      if (items[k].kind === "system" && open[k]) for (const ck of items[k].children) list.appendChild(row(ck, items[ck]));
+    }
+  }
+}
+
+const panes = {
+  coordinator: `<span class="dim">❯</span> pasted: screenshot of the notary's message about the signing date
+
+<span class="ok">●</span> Filed under notary:deed-amendment (waiting). The notary proposes
+  Friday 2 Jan, 10:00. That needs you in person.
+
+  It does not collide with anything dated. Shall I confirm Friday with them?
+  <span class="dim">(sending a message needs your approval)</span>
+
+<span class="dim">❯</span> yes, confirm. and what should I pick up after the tax reply?
+
+<span class="ok">●</span> Confirmed with the notary.
+
+  After hq:tax-reply, by your own rules:
+  1. campus-payment — the deploy is half done; bridge is waiting on the gateway fix.
+  2. partner-b:hub-offer — 21 days without contact; offer valid to 31 Jan.
+
+  Load is 7 of 8. Activating anything else means parking something first.
+
+<span class="dim">❯</span> █`,
+  session: (it) => `<span class="dim">── ${it.name} ──────────────────────────────────────────────</span>
+
+<span class="dim">(the worker's live terminal appears here, as in the current build)</span>
+
+${it.need ? `<span class="q">Ask · Evidence</span>
+  Which source should section 3 cite as primary evidence?
+  ❯ 1. General ledger export
+    2. Bank statements
+    3. Type something else` : `<span class="ok">●</span> ${it.note}
+
+<span class="dim">❯</span> █`}`,
+  system: (it) => `<span class="dim">── ${it.name}: coordination ─────────────────────────────────</span>
+
+${it.children.map((k) => `  ${k.padEnd(26)} ${items[k].worker}`).join("\n")}
+
+<span class="dim">Pending between workers</span>
+  ledger:bridge waits for gateway:reconciliation before tagging the release.
+
+<span class="dim">Agreed</span>
+  Release order: bridge, then gateway.
+
+<span class="dim">Select a worker in the list to bring its session here.</span>`,
+  note: (it) => `<span class="dim">Handoff note</span>
+${it.note}
+
+<span class="dim">Log</span>
+${it.log.map(([d, t]) => `${d.padEnd(8)}${t}`).join("\n") || "—"}
+
+<span class="dim">This item has no running session.</span>`,
+};
+
+function renderCentre() {
+  const it = items[selected];
+  const pane = $("pane"), buttons = $("barButtons");
+  buttons.replaceChildren();
+  if (it.kind === "coordinator") {
+    $("barText").textContent = "life:coordinator";
+    pane.className = ""; pane.innerHTML = panes.coordinator;
+    return;
+  }
+  $("barText").textContent = it.name + (it.pane === "session" ? "  ·  " + it.worker : "");
+  if (it.pane === "session" && !it.untracked) buttons.appendChild(el("button", "", "Stop"));
+  pane.className = it.pane === "note" ? "note" : "";
+  pane.innerHTML = panes[it.pane](it);
+}
+
+function field(dl, k, v, cls) { dl.appendChild(el("dt", "", k)); dl.appendChild(el("dd", cls || "", v)); }
+function lines(rec, title, rows, undo) {
+  rec.appendChild(el("h2", "", title));
+  for (const [when, what, cls] of rows) {
+    const l = el("div", "line");
+    l.appendChild(el("span", "when", when));
+    l.appendChild(el("span", "what" + (cls ? " " + cls : ""), what));
+    if (undo) { const u = el("span", "undo", "↶"); u.title = "Undo this filing"; l.appendChild(u); }
+    rec.appendChild(l);
+  }
+}
+
+function renderRecord() {
+  const it = items[selected], rec = $("record");
+  rec.replaceChildren();
+  if (it.kind === "coordinator") {
+    rec.appendChild(el("h1", "", "Overview"));
+    lines(rec, "DEADLINES, NEXT 14 DAYS", [["14 Jan", "tax reply (hard)", "due"], ["15 Jan", "monthly tax filing (hard)", "due"], ["10 Jan", "blog post (soft)"]]);
+    lines(rec, "WAITING ON OTHERS", [["21 d", "partner-b:hub-offer"], ["9 d", "client-a:phase-2-letter"], ["4 d", "notary:deed-amendment"]]);
+    lines(rec, "FILED TODAY", [["20:41", "notary date → notary:deed-amendment"], ["13:52", "meeting note → partner-b:hub-offer"], ["10:05", "proposal outcome → register"]], true);
+    return;
+  }
+  rec.appendChild(el("h1", "", it.name));
+  const dl = el("dl");
+  if (it.untracked) {
+    field(dl, "State", it.worker);
+  } else {
+    field(dl, "Value", it.value);
+    field(dl, "Weight", it.kind === "system" ? "load " + it.weight + " (sum of its workers)" : it.weight);
+    field(dl, "Due", it.due, /hard/.test(it.due) ? "due" : "");
+    field(dl, "Clock", it.clock);
+    field(dl, "Worker", it.worker);
+  }
+  rec.appendChild(dl);
+  rec.appendChild(el("h2", "", it.untracked ? "NOTE" : "LAST NOTE"));
+  rec.appendChild(el("p", "", it.note));
+  if (it.log.length) lines(rec, "LOG", it.log);
+  const actions = el("div", "actions");
+  const add = (t) => actions.appendChild(el("button", "", t));
+  if (it.untracked) { add("Adopt into an item"); add("Remove"); }
+  else if (it.group === "PARKED" || it.group === "WAITING") add("Activate");
+  else if (it.kind === "system") add("Park");
+  else { add("Park"); if (it.pane === "session") add("Stop worker"); }
+  rec.appendChild(actions);
+}
+
+function render() { renderList(); renderCentre(); renderRecord(); }
+render();
+</script>
+</body>
+</html>
