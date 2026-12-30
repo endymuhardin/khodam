@@ -1,0 +1,214 @@
+// Package web serves the page and relays a session's terminal to the browser.
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/creack/pty"
+
+	"khodam/internal/runner"
+)
+
+//go:embed static
+var staticFiles embed.FS
+
+type Server struct {
+	Claude runner.Claude
+	// UploadDir receives images dropped or pasted into the page. It must
+	// exist and must lie outside any repository.
+	UploadDir string
+}
+
+const maxUpload = 20 << 20
+
+var imageExt = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+func (s Server) Handler() (http.Handler, error) {
+	static, err := fs.Sub(staticFiles, "static")
+	if err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServer(http.FS(static)))
+	mux.HandleFunc("GET /api/sessions", s.sessions)
+	mux.HandleFunc("GET /ws/attach", s.attach)
+	mux.HandleFunc("POST /api/uploads", s.upload)
+	return mux, nil
+}
+
+func (s Server) sessions(w http.ResponseWriter, r *http.Request) {
+	sessions, err := s.Claude.List(r.Context())
+	if err != nil {
+		slog.Error("list sessions", "error", err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(sessions); err != nil {
+		slog.Error("write sessions", "error", err)
+	}
+}
+
+// upload stores one image and answers with its absolute path, which the page
+// then types into the session, as dragging a file into a terminal does.
+func (s Server) upload(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "http://"+r.Host {
+		slog.Error("upload refused: foreign origin", "origin", r.Header.Get("Origin"))
+		http.Error(w, "foreign origin", http.StatusForbidden)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUpload))
+	if err != nil {
+		slog.Error("read upload", "error", err)
+		http.Error(w, "cannot read upload: "+err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	kind := http.DetectContentType(data)
+	ext, ok := imageExt[kind]
+	if !ok {
+		slog.Error("upload refused: not a supported image", "detected", kind)
+		http.Error(w, "not a supported image: "+kind, http.StatusUnsupportedMediaType)
+		return
+	}
+	suffix := make([]byte, 4)
+	if _, err := rand.Read(suffix); err != nil {
+		slog.Error("random name", "error", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	name := time.Now().Format("20060102-150405") + "-" + hex.EncodeToString(suffix) + ext
+	path := filepath.Join(s.UploadDir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		slog.Error("store upload", "path", path, "error", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	slog.Info("stored upload", "path", path, "bytes", len(data))
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"path": path})
+}
+
+type control struct {
+	Type string `json:"type"`
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
+}
+
+// attach runs `claude attach <id>` in a pseudo-terminal and relays it over a
+// WebSocket. Binary frames carry terminal bytes in both directions; text
+// frames from the browser carry control messages. Closing the socket ends
+// the attach process only; the background session keeps running.
+func (s Server) attach(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	cmd, err := s.Claude.AttachCommand(r.Context(), id)
+	if err != nil {
+		slog.Error("attach refused", "id", id, "error", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Accept rejects a cross-origin handshake: no OriginPatterns are set, so
+	// only a page served by this server may open a terminal.
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		slog.Error("websocket accept", "error", err)
+		return
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(1 << 20)
+
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	tty, err := pty.Start(cmd)
+	if err != nil {
+		slog.Error("start attach", "id", id, "error", err)
+		conn.Close(websocket.StatusInternalError, "cannot start attach: "+err.Error())
+		return
+	}
+	slog.Info("attached", "id", id, "pid", cmd.Process.Pid)
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	go func() {
+		defer cancel()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := tty.Read(buf)
+			if n > 0 {
+				if werr := conn.Write(ctx, websocket.MessageBinary, buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
+					slog.Error("read terminal", "id", id, "error", err)
+				}
+				return
+			}
+		}
+	}()
+
+	for {
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
+			break
+		}
+		if kind == websocket.MessageBinary {
+			if _, err := tty.Write(data); err != nil {
+				slog.Error("write terminal", "id", id, "error", err)
+				break
+			}
+			continue
+		}
+		var msg control
+		if err := json.Unmarshal(data, &msg); err != nil {
+			slog.Error("bad control message", "id", id, "error", err)
+			conn.Close(websocket.StatusUnsupportedData, "bad control message")
+			break
+		}
+		if msg.Type != "resize" || msg.Cols == 0 || msg.Rows == 0 {
+			slog.Error("unknown control message", "id", id, "type", msg.Type)
+			conn.Close(websocket.StatusUnsupportedData, "unknown control message")
+			break
+		}
+		if err := pty.Setsize(tty, &pty.Winsize{Cols: msg.Cols, Rows: msg.Rows}); err != nil {
+			slog.Error("resize terminal", "id", id, "error", err)
+		}
+	}
+
+	cancel()
+	tty.Close()
+	// Ending the attach client leaves the background session running.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		slog.Error("signal attach process", "id", id, "error", err)
+	}
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		slog.Error("attach process did not exit, killing", "id", id, "pid", cmd.Process.Pid)
+		cmd.Process.Kill()
+		<-done
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+	slog.Info("detached", "id", id)
+}
