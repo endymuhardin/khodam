@@ -114,7 +114,7 @@ func client(args []string) error {
 
 func item(a api, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: item show|create|activate|park|wait|close|note|start ...")
+		return errors.New("usage: item show|create|activate|park|wait|close|note|start|send ...")
 	}
 	verb := args[0]
 	fs := flag.NewFlagSet("item "+verb, flag.ContinueOnError)
@@ -150,7 +150,7 @@ func item(a api, args []string) error {
 		}
 		return printJSON(out)
 	}
-	fields := map[string]string{"activate": "reason", "park": "reason", "wait": "on", "close": "outcome", "note": "text", "start": "instruction"}
+	fields := map[string]string{"activate": "reason", "park": "reason", "wait": "on", "close": "outcome", "note": "text", "start": "instruction", "send": "instruction"}
 	field, ok := fields[verb]
 	if !ok {
 		return fmt.Errorf("unknown item command %q", verb)

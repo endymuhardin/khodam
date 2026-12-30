@@ -197,7 +197,15 @@ func attach(id string) {
 	fmt.Printf("FAKE SESSION %s\r\n> ", name)
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
-		line := strings.TrimSpace(in.Text())
+		line := in.Text()
+		// A bracketed paste arrives as one input, line breaks included.
+		if strings.Contains(line, "\x1b[200~") {
+			for !strings.Contains(line, "\x1b[201~") && in.Scan() {
+				line += "\n" + in.Text()
+			}
+			line = strings.NewReplacer("\x1b[200~", "", "\x1b[201~", "").Replace(line)
+		}
+		line = strings.TrimSpace(line)
 		switch line {
 		case "/exit":
 			// The real client leaves the session and shows its session browser.

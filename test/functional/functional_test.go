@@ -733,6 +733,69 @@ func TestTerminalCarriesTheSessionAndExitEndsIt(t *testing.T) {
 	}
 }
 
+func (e *env) transcripts() string {
+	e.t.Helper()
+	paths, _ := filepath.Glob(filepath.Join(e.home, ".claude", "projects", "fake", "*.jsonl"))
+	var all strings.Builder
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		all.Write(data)
+	}
+	return all.String()
+}
+
+func TestCoordinatorRelaysAnInstructionToARunningWorker(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "stale", "light"), m{"instruction": "OLD3D look at it"}))
+	e.mustPost("/api/items", with(item("alpha", "question", "light"), m{"instruction": "ASK which bank"}))
+	e.mustPost("/api/items", with(item("alpha", "idle", "light"), m{"state": "parked", "instruction": ""}))
+
+	if out, err := e.cli("item", "send", "alpha-stale", "-instruction", "rebase on main\nthen run the tests"); err != nil {
+		t.Fatalf("send: %v\n%s", err, out)
+	}
+	if !strings.Contains(e.transcripts(), `From the coordinator: rebase on main\nthen run the tests`) {
+		t.Fatalf("the worker did not receive the instruction as one input:\n%s", e.transcripts())
+	}
+	_, out := e.do("GET", "/api/items/alpha-stale", "", nil)
+	if !strings.Contains(string(out), "instruction-sent") || !strings.Contains(string(out), "then run the tests") {
+		t.Fatalf("the relayed instruction is missing from the item's log: %s", out)
+	}
+	if !strings.Contains(e.gitLog(), "instruction sent to alpha-stale") {
+		t.Fatalf("no commit for the relayed instruction:\n%s", e.gitLog())
+	}
+	// Relayed text is not the user's own input: the worker stays faded.
+	row := find(rows(e.board(), "items"), "id", "alpha-stale")
+	if row["fade"].(float64) != 3 || row["worker"].(m)["running"] != true {
+		t.Fatalf("row after a relayed instruction: %v", row)
+	}
+
+	refused := func(what, id, instruction, want string) {
+		t.Helper()
+		code, body := e.do("POST", "/api/items/"+id+"/send", e.base, m{"instruction": instruction})
+		if code != 422 || !strings.Contains(string(body), want) {
+			t.Fatalf("%s: %d %s", what, code, body)
+		}
+	}
+	refused("a worker waiting on the user", "alpha-question", "carry on", "waiting on the user")
+	refused("an item without a worker", "alpha-idle", "carry on", "no worker")
+	refused("an empty instruction", "alpha-stale", "  ", "an instruction is required")
+	refused("control characters", "alpha-stale", "carry on\x1b[201~/exit", "control characters")
+
+	id := row["worker"].(m)["id"].(string)
+	conn, ctx := e.attach(id)
+	readUntil(t, ctx, conn, "FAKE SESSION alpha:stale")
+	refused("a worker open in the page", "alpha-stale", "carry on", "open in the page")
+	conn.Close(websocket.StatusNormalClosure, "")
+	e.claude(e.workspace, "stop", id)
+	refused("an ended worker", "alpha-stale", "carry on", "has ended")
+	if strings.Contains(e.transcripts(), "carry on") {
+		t.Fatalf("a refused instruction reached a worker:\n%s", e.transcripts())
+	}
+}
+
 func (e *env) cli(args ...string) (string, error) {
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), append([]string{"-url", e.base}, args...)...)
 	cmd.Env = e.environ

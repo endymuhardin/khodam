@@ -37,6 +37,7 @@ type Runner interface {
 	List(ctx context.Context) ([]runner.Session, error)
 	Start(ctx context.Context, repo, task, instruction string) (runner.Session, error)
 	Stop(ctx context.Context, id string) error
+	Send(ctx context.Context, id, text string) error
 	Remove(ctx context.Context, id string) error
 	Activity(sessionID string) (runner.Activity, error)
 	LateDays(since time.Time, hour int, loc *time.Location) (map[string]bool, error)
@@ -57,6 +58,7 @@ type Harness struct {
 	late     map[string]bool
 	lateAt   time.Time
 	lateErr  error
+	viewing  map[string]int
 }
 
 const coordinatorTask = "coordinator"
@@ -564,6 +566,57 @@ func (h *Harness) StartWorker(ctx context.Context, id, instruction string) (stor
 		return it, err
 	}
 	_, err = h.Store.Commit("worker started for " + it.ID)
+	return it, err
+}
+
+// Viewing records that a session is open in a terminal in the page, until
+// the returned function is called.
+func (h *Harness) Viewing(shortID string) func() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.viewing == nil {
+		h.viewing = map[string]int{}
+	}
+	h.viewing[shortID]++
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.viewing[shortID]--
+	}
+}
+
+// Send relays an instruction to the running worker of an item.
+func (h *Harness) Send(ctx context.Context, id, instruction string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.Repo == "" {
+		return it, errors.New("this item has no repository and task, so it has no worker")
+	}
+	h.forgetSessions()
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return it, err
+	}
+	s, ok := sessionFor(it, sessions)
+	if !ok {
+		return it, errors.New("this item has no worker; start one")
+	}
+	h.mu.Lock()
+	open := h.viewing[s.ID] > 0
+	h.mu.Unlock()
+	if open {
+		return it, errors.New("the worker is open in the page; relayed text would mix with what is being typed there")
+	}
+	if err := h.Runner.Send(ctx, s.ID, instruction); err != nil {
+		return it, err
+	}
+	h.forgetSessions()
+	if err := h.record(it, "instruction-sent", strings.TrimSpace(instruction), ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("instruction sent to " + it.ID)
 	return it, err
 }
 

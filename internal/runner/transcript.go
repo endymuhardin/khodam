@@ -62,7 +62,9 @@ func (l transcriptLine) typedByUser() bool {
 	if other {
 		return false
 	}
-	return !strings.HasPrefix(strings.TrimSpace(text), "<")
+	text = strings.TrimSpace(text)
+	// Text relayed by Send was not typed into this session by the user.
+	return !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, RelayPrefix)
 }
 
 func (c Claude) transcriptPath(sessionID string) (string, error) {
