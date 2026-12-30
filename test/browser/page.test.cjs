@@ -132,6 +132,10 @@ test("opens on the coordinator with its session and the overview", async (t) => 
   const overview = await page.locator("#record").innerText();
   for (const heading of ["Overview", "DEADLINES, NEXT 14 DAYS", "WAITING ON OTHERS", "FILED TODAY"]) assert.ok(overview.includes(heading), heading);
   assert.equal(await page.title(), "Khodam");
+  assert.equal(await page.locator("#favicon").getAttribute("href"), "favicon.svg");
+  for (const icon of ["favicon.svg", "favicon-need.svg"]) {
+    assert.equal(await page.evaluate(async (u) => (await fetch(u)).headers.get("Content-Type"), icon), "image/svg+xml", icon);
+  }
   assert.equal(await page.locator("h2", { hasText: "STOPPED" }).count(), 0);
   // The three zones fill the window down to its bottom edge.
   for (const zone of ["#list", "#centre", "#side"]) {
@@ -177,17 +181,19 @@ test("the New form requires weight and value, then creates the item and shows it
   assert.equal(await page.locator("#barButtons button", { hasText: "Stop worker" }).count(), 1);
 });
 
-test("a worker's question moves the item to Needs you and into the tab title", async (t) => {
+test("a worker's question moves the item to Needs you and into the tab title and icon", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "chat", "light"));
   await row(page, "alpha:chat").click();
   await expectText(terminal(page), "FAKE SESSION alpha:chat");
   await typeInTerminal(page, "/ask");
   await page.waitForFunction(() => document.title === "(1) Khodam", null, { timeout: 8000 });
+  assert.equal(await page.locator("#favicon").getAttribute("href"), "favicon-need.svg");
   assert.deepEqual(await group(page, "NEEDS YOU"), ["alpha:chat"]);
   assert.deepEqual(await group(page, "ACTIVE"), []);
   await typeInTerminal(page, "the second one");
   await page.waitForFunction(() => document.title === "Khodam", null, { timeout: 8000 });
+  assert.equal(await page.locator("#favicon").getAttribute("href"), "favicon.svg");
   assert.equal(await group(page, "NEEDS YOU"), null);
   // Selecting something else leaves the worker running.
   await row(page, "Coordinator").click();

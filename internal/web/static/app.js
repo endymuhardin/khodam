@@ -356,6 +356,8 @@ function renderTop() {
   const need = board.items.filter((r) => r.needsYou && r.kind !== "system").length +
     (board.coordinator && board.coordinator.running && board.coordinator.status === "waiting" ? 1 : 0);
   document.title = (need ? "(" + need + ") " : "") + "Khodam";
+  // A pinned tab shows no title, so the icon carries the same signal.
+  $("favicon").setAttribute("href", need ? "favicon-need.svg" : "favicon.svg");
 }
 
 // ------------------------------------------------------------------ centre
