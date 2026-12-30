@@ -21,6 +21,10 @@
   #top { display: flex; gap: 28px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
   #top .bars { letter-spacing: 1px; font-size: 11px; }
   #top .bars .empty { color: var(--line); }
+  #load { cursor: pointer; }
+  #load.calm .bars { color: var(--ok); }
+  #load.stretch .bars { color: var(--need); }
+  #load.full .bars { color: var(--due); }
   #top .mock { margin-left: auto; color: var(--dim); }
   .due { color: var(--due); }
 
@@ -74,7 +78,7 @@
 </head>
 <body>
 <div id="top">
-  <div>Load 7/8 <span class="bars">▮▮▮▮▮▮▮<span class="empty">▮</span></span></div>
+  <div id="load" title="Green up to 4, amber from 5 to 7, red at 8. Click to step through the levels (mock only)."></div>
   <div>Next deadline: <span class="due">tax reply, 14 Jan (15 d)</span></div>
   <div class="mock">design mock · placeholder data · nothing here is live</div>
 </div>
@@ -340,7 +344,18 @@ function renderRecord() {
   if (it.log.length) lines(rec, "LOG", it.log);
 }
 
-function render() { renderList(); renderCentre(); renderRecord(); }
+// The total is coloured by how close it is to the limit of 8. Rows are not
+// coloured: their bar count already says heavy or light.
+let load = 7;
+function renderLoad() {
+  const e = $("load");
+  e.className = load >= 8 ? "full" : load >= 5 ? "stretch" : "calm";
+  e.innerHTML = "Load " + load + "/8 <span class=\"bars\">" + "▮".repeat(Math.min(load, 8)) +
+    "<span class=\"empty\">" + "▮".repeat(Math.max(0, 8 - load)) + "</span></span>";
+}
+$("load").onclick = () => { load = load >= 8 ? 3 : load + 1; renderLoad(); };
+
+function render() { renderList(); renderCentre(); renderRecord(); renderLoad(); }
 render();
 </script>
 </body>
