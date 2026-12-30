@@ -48,7 +48,12 @@ func (s Server) Handler() (http.Handler, error) {
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServer(http.FS(static)))
+	files := http.FileServer(http.FS(static))
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		// The page changes with every build; a cached copy shows stale behaviour.
+		w.Header().Set("Cache-Control", "no-store")
+		files.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /api/sessions", s.sessions)
 	mux.HandleFunc("GET /ws/attach", s.attach)
 	mux.HandleFunc("POST /api/uploads", s.upload)

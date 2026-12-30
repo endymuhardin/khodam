@@ -106,6 +106,28 @@ window.addEventListener("paste", (e) => {
   }
 }, true);
 
+// The list's width is set by dragging the divider and kept per browser.
+const divider = document.getElementById("divider");
+const WIDTH_KEY = "khodam.sideWidth";
+function setSideWidth(px) {
+  const width = Math.max(160, Math.min(px, window.innerWidth - 320));
+  document.body.style.setProperty("--side", width + "px");
+  return width;
+}
+const savedWidth = Number(localStorage.getItem(WIDTH_KEY));
+if (savedWidth > 0) setSideWidth(savedWidth);
+divider.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  divider.setPointerCapture(e.pointerId);
+  const move = (ev) => localStorage.setItem(WIDTH_KEY, String(setSideWidth(ev.clientX)));
+  const up = () => {
+    divider.removeEventListener("pointermove", move);
+    divider.removeEventListener("pointerup", up);
+  };
+  divider.addEventListener("pointermove", move);
+  divider.addEventListener("pointerup", up);
+});
+
 let lastSessions = [];
 
 function group(title, sessions) {
@@ -116,7 +138,7 @@ function group(title, sessions) {
   for (const s of sessions) {
     const b = document.createElement("button");
     b.textContent = s.name;
-    b.title = s.cwd;
+    b.title = s.name;
     if (s.state === "blocked") b.classList.add("need");
     if (s.id && s.id === selectedId) b.classList.add("selected");
     if (s.kind === "background") b.onclick = () => attach(s);
