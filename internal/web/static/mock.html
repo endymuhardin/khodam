@@ -52,6 +52,8 @@
 
   #record { overflow-y: auto; padding: 8px 12px 14px; }
   #record h1 { font-size: 13px; margin: 0 0 6px; }
+  #record .itemHead { display: flex; gap: 6px; align-items: baseline; border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 7px; }
+  #record .itemHead h1 { flex: 1; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #record h2 { margin: 14px 0 3px; }
   #record dl { display: grid; grid-template-columns: 84px 1fr; gap: 1px 8px; margin: 0; }
   #record dt { color: var(--dim); } #record dd { margin: 0; }
@@ -255,7 +257,7 @@ function renderCentre() {
     return;
   }
   $("barText").textContent = it.name + (it.pane === "session" ? "  ·  " + it.worker : "");
-  if (it.pane === "session" && !it.untracked) buttons.appendChild(el("button", "", "Stop"));
+  if (it.pane === "session" && !it.untracked) buttons.appendChild(el("button", "", "Stop worker"));
   pane.className = it.pane === "note" ? "note" : "";
   pane.innerHTML = panes[it.pane](it);
 }
@@ -308,7 +310,15 @@ function renderRecord() {
     lines(rec, "FILED TODAY", [["20:41", "notary date → notary:deed-amendment"], ["13:52", "meeting note → partner-b:hub-offer"], ["10:05", "proposal outcome → register"]], true);
     return;
   }
-  rec.appendChild(el("h1", "", it.name));
+  // Actions that change the item sit in the item's own header. Stopping the
+  // worker is in the bar above its terminal, beside the worker's name.
+  const head = el("div", "itemHead");
+  head.appendChild(el("h1", "", it.name));
+  const add = (t) => head.appendChild(el("button", "", t));
+  if (it.untracked) { add("Adopt"); add("Remove"); }
+  else if (it.group === "PARKED" || it.group === "WAITING") add("Activate");
+  else add("Park");
+  rec.appendChild(head);
   const dl = el("dl");
   if (it.untracked) {
     field(dl, "State", it.worker);
@@ -323,13 +333,6 @@ function renderRecord() {
   rec.appendChild(el("h2", "", it.untracked ? "NOTE" : "LAST NOTE"));
   rec.appendChild(el("p", "", it.note));
   if (it.log.length) lines(rec, "LOG", it.log);
-  const actions = el("div", "actions");
-  const add = (t) => actions.appendChild(el("button", "", t));
-  if (it.untracked) { add("Adopt into an item"); add("Remove"); }
-  else if (it.group === "PARKED" || it.group === "WAITING") add("Activate");
-  else if (it.kind === "system") add("Park");
-  else { add("Park"); if (it.pane === "session") add("Stop worker"); }
-  rec.appendChild(actions);
 }
 
 function render() { renderList(); renderCentre(); renderRecord(); }
