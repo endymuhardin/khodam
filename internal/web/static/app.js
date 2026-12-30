@@ -3,6 +3,10 @@
 const listEl = document.getElementById("list");
 const statusEl = document.getElementById("status");
 const stopEl = document.getElementById("stop");
+const resumeEl = document.getElementById("resume");
+
+// A session whose process has ended carries no status.
+const ended = (s) => s.state === "stopped" || s.state === "failed" || !s.status;
 const dark = window.matchMedia("(prefers-color-scheme: dark)");
 
 const themes = {
@@ -43,11 +47,28 @@ term.onData((data) => {
 term.onResize(sendResize);
 new ResizeObserver(() => fit.fit()).observe(document.getElementById("term"));
 
-function attach(session) {
+function closeSocket() {
   if (socket) {
     socket.onclose = null;
     socket.close();
+    socket = null;
   }
+}
+
+// select shows a session in the pane. A running one is attached. An ended
+// one is only shown as ended: resuming it starts its process again, so that
+// takes the Resume button.
+function select(session) {
+  if (!ended(session)) return attach(session);
+  closeSocket();
+  selectedId = session.id;
+  term.reset();
+  setStatus(session.name + "  ·  " + session.state + ", not running. Resume continues its conversation.");
+  render(lastSessions);
+}
+
+function attach(session) {
+  closeSocket();
   selectedId = session.id;
   term.reset();
   setStatus("Attaching to " + session.name + " …");
@@ -60,10 +81,22 @@ function attach(session) {
   };
   ws.onmessage = (e) => term.write(new Uint8Array(e.data));
   ws.onerror = () => setStatus("Connection to " + session.name + " failed. See the server log.", true);
-  ws.onclose = (e) => {
+  ws.onclose = async (e) => {
     if (socket !== ws) return;
     socket = null;
-    setStatus("Detached from " + session.name + (e.reason ? ": " + e.reason : ""), e.code !== 1000);
+    await refresh();
+    const now = lastSessions.find((s) => s.id === session.id);
+    if (selectedId !== session.id) return;
+    if (!now) {
+      selectedId = null;
+      term.reset();
+      setStatus(session.name + " is no longer listed.");
+    } else if (ended(now)) {
+      select(now);
+    } else {
+      setStatus("Connection to " + session.name + " closed" + (e.reason ? ": " + e.reason : "") + ". The session is still running; use Reconnect.", true);
+    }
+    render(lastSessions);
   };
   socket = ws;
   render(lastSessions);
@@ -141,7 +174,7 @@ function group(title, sessions) {
     b.title = s.name;
     if (s.state === "blocked") b.classList.add("need");
     if (s.id && s.id === selectedId) b.classList.add("selected");
-    if (s.kind === "background") b.onclick = () => attach(s);
+    if (s.kind === "background") b.onclick = () => select(s);
     else b.disabled = true;
     listEl.appendChild(b);
   }
@@ -150,8 +183,6 @@ function group(title, sessions) {
 function render(sessions) {
   listEl.replaceChildren();
   const bg = sessions.filter((s) => s.kind === "background");
-  // A session whose process has ended carries no status.
-  const ended = (s) => s.state === "stopped" || s.state === "failed" || !s.status;
   group("NEEDS YOU", bg.filter((s) => s.state === "blocked"));
   group("WORKING", bg.filter((s) => s.state === "working"));
   group("IDLE", bg.filter((s) => s.state === "done" && !ended(s)));
@@ -159,6 +190,9 @@ function render(sessions) {
   group("UNTRACKED", sessions.filter((s) => s.kind !== "background"));
   const current = bg.find((s) => s.id === selectedId);
   stopEl.hidden = !current || ended(current);
+  const connected = socket && socket.readyState <= WebSocket.OPEN;
+  resumeEl.hidden = !current || Boolean(connected);
+  resumeEl.textContent = current && ended(current) ? "Resume" : "Reconnect";
   const need = bg.filter((s) => s.state === "blocked").length;
   document.title = (need ? "(" + need + ") " : "") + "Khodam";
 }
@@ -197,6 +231,11 @@ stopEl.onclick = async () => {
   } catch (err) {
     setStatus("Not stopped: " + err.message, true);
   }
+};
+
+resumeEl.onclick = () => {
+  const s = lastSessions.find((x) => x.id === selectedId);
+  if (s) attach(s);
 };
 
 const newForm = document.getElementById("new");
