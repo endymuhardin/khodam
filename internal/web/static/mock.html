@@ -19,8 +19,8 @@
   h2 { font-size: 11px; font-weight: normal; color: var(--dim); margin: 12px 10px 2px; letter-spacing: .04em; }
 
   #top { display: flex; gap: 28px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
-  #top .meter { display: inline-block; width: 96px; height: 8px; border: 1px solid var(--line); vertical-align: middle; margin-left: 6px; }
-  #top .meter i { display: block; height: 100%; background: var(--fg); }
+  #top .bars { letter-spacing: 1px; font-size: 11px; }
+  #top .bars .empty { color: var(--line); }
   #top .mock { margin-left: auto; color: var(--dim); }
   .due { color: var(--due); }
 
@@ -38,7 +38,7 @@
   .row.selected { background: var(--sel); }
   .row.child { padding-left: 26px; }
   .row.need .name::before { content: "● "; color: var(--need); }
-  .row.heavy .tag { color: var(--heavy); }
+  .row .bars { color: var(--fg); letter-spacing: 1px; font-size: 11px; }
   .row.fade1 { opacity: .7; } .row.fade2 { opacity: .5; } .row.fade3 { opacity: .32; }
   .pin { border-bottom: 1px solid var(--line); padding-top: 6px; padding-bottom: 6px; }
   h2.toggle { cursor: pointer; }
@@ -74,7 +74,7 @@
 </head>
 <body>
 <div id="top">
-  <div>Load 7/8<span class="meter"><i style="width:87.5%"></i></span></div>
+  <div>Load 7/8 <span class="bars">▮▮▮▮▮▮▮<span class="empty">▮</span></span></div>
   <div>Next deadline: <span class="due">tax reply, 14 Jan (15 d)</span></div>
   <div class="mock">design mock · placeholder data · nothing here is live</div>
 </div>
@@ -167,11 +167,16 @@ function row(key, it) {
   let label = it.name;
   if (it.kind === "system") label = (open[key] ? "▾ " : "▸ ") + it.name;
   r.appendChild(el("span", "name", label));
-  let meta = "";
+  // Weight is drawn as bars, one per unit of load: heavy is two, light is
+  // one, a system shows the sum of its workers. Only items that count
+  // toward the load carry bars; waiting items show days since last contact.
+  const counts = it.group === "NEEDS YOU" || it.group === "ACTIVE" || it.child;
+  let meta = "", bars = false;
   if (it.days !== undefined) meta = it.days + " d";
-  else if (it.kind === "system") meta = "load " + it.weight;
-  else if (it.weight === "heavy") meta = "H";
-  const m = el("span", "meta tag", meta);
+  else if (counts && it.kind === "system") { meta = "▮".repeat(Number(it.weight)); bars = true; }
+  else if (counts && it.weight) { meta = it.weight === "heavy" ? "▮▮" : "▮"; bars = true; }
+  const m = el("span", "meta" + (bars ? " bars" : ""), meta);
+  if (bars) m.title = it.kind === "system" ? "load " + it.weight : it.weight + " (load " + (it.weight === "heavy" ? 2 : 1) + ")";
   r.appendChild(m);
   r.onclick = () => { if (it.kind === "system" && key === selected) open[key] = !open[key]; selected = key; creating = false; render(); };
   return r;
