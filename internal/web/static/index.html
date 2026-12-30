@@ -13,7 +13,7 @@
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { --side: 270px; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); background: var(--bg); color: var(--fg);
+  body { --side: 270px; display: flex; flex-direction: column; background: var(--bg); color: var(--fg);
          font: 13px/1.45 ui-monospace, Menlo, monospace; }
   button, input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); padding: 1px 6px; }
   button { cursor: pointer; padding: 1px 8px; }
@@ -35,7 +35,7 @@
   .flag span { flex: 1; }
   #problems { padding: 4px 10px; color: var(--due); border-bottom: 1px solid var(--line); white-space: pre-wrap; }
 
-  #body { display: grid; grid-template-columns: var(--side) 5px minmax(0, 1fr) 330px; min-height: 0; }
+  #body { flex: 1; display: grid; grid-template-columns: var(--side) 5px minmax(0, 1fr) 330px; min-height: 0; }
   #list { overflow-y: auto; padding-bottom: 10px; min-width: 0; }
   #divider { cursor: col-resize; border-left: 1px solid var(--line); touch-action: none; }
   #divider:hover { background: var(--sel); }

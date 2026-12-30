@@ -263,6 +263,10 @@ function itemRow(row, child) {
     opts.bars = true;
     opts.metaTitle = row.kind === "system" ? "load " + row.load : row.weight + " (load " + row.load + ")";
   }
+  if (child && row.state !== "active" && row.state !== "waiting") {
+    // A member that is not being worked on says so; its system may be active.
+    opts.meta = row.state;
+  }
   if (row.kind === "system") {
     opts.system = row.id;
     opts.prefix = closedSystems[row.id] ? "▸ " : "▾ ";

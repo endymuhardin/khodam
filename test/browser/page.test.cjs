@@ -133,6 +133,11 @@ test("opens on the coordinator with its session and the overview", async (t) => 
   for (const heading of ["Overview", "DEADLINES, NEXT 14 DAYS", "WAITING ON OTHERS", "FILED TODAY"]) assert.ok(overview.includes(heading), heading);
   assert.equal(await page.title(), "Khodam");
   assert.equal(await page.locator("h2", { hasText: "STOPPED" }).count(), 0);
+  // The three zones fill the window down to its bottom edge.
+  for (const zone of ["#list", "#centre", "#side"]) {
+    const box = await page.locator(zone).boundingBox();
+    assert.equal(Math.round(box.y + box.height), 900, zone + " ends at " + (box.y + box.height));
+  }
   // What is typed reaches the session.
   await typeInTerminal(page, "file this note");
   await expectText(terminal(page), "You said: file this note");
@@ -286,9 +291,11 @@ test("systems expand to their members and carry the sum of their load", async (t
   await api("/api/items", item("", "", "", { title: "Payment stack", kind: "system", instruction: "" }));
   await api("/api/items", item("alpha", "gateway", "heavy", { system: "payment-stack" }));
   await api("/api/items", item("group/beta", "ledger", "light", { system: "payment-stack", instruction: "ASK which ledger" }));
+  await api("/api/items", item("alpha", "refunds", "heavy", { system: "payment-stack", state: "parked", instruction: "" }));
   await page.reload();
   await expectText(page.locator("#list"), "Payment stack");
-  assert.deepEqual(await group(page, "ACTIVE"), ["▾ Payment stack", "alpha:gateway", "beta:ledger"]);
+  assert.deepEqual(await group(page, "ACTIVE"), ["▾ Payment stack", "alpha:gateway", "alpha:refunds", "beta:ledger"]);
+  assert.equal(await row(page, "alpha:refunds").locator(".meta").innerText(), "parked");
   assert.equal(await row(page, "Payment stack").locator(".meta").innerText(), "▮▮▮");
   assert.match(await row(page, "beta:ledger").getAttribute("class"), /child.*need|need.*child/);
   await expectText(page.locator("#load"), "Load 3/8");
