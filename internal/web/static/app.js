@@ -494,6 +494,10 @@ function renderCentre() {
   closeSocket();
   showTerminal(false);
   const note = $("note");
+  // The pane is redrawn at every refresh; what is being typed is carried over.
+  const old = $("startInstruction");
+  const typed = old && { item: old.dataset.item, text: old.value, focused: document.activeElement === old,
+    start: old.selectionStart, end: old.selectionEnd, height: old.style.height };
   note.replaceChildren();
 
   if (live) {
@@ -565,6 +569,7 @@ function renderCentre() {
     text.placeholder = "first instruction";
     text.required = true;
     text.id = "startInstruction";
+    text.dataset.item = row.id;
     const error = el("div", "formError");
     form.appendChild(text);
     form.appendChild(el("button", "", "Start worker"));
@@ -577,6 +582,14 @@ function renderCentre() {
       } catch (err) { error.textContent = err.message; }
     };
     note.appendChild(form);
+    if (typed && typed.item === row.id) {
+      text.value = typed.text;
+      text.style.height = typed.height;
+      if (typed.focused) {
+        text.focus();
+        text.setSelectionRange(typed.start, typed.end);
+      }
+    }
   }
 }
 

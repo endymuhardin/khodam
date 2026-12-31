@@ -305,6 +305,22 @@ test("an active item without a session offers to start its worker", async (t) =>
   await page.reload();
   await row(page, "alpha:later").click();
   await expectText(page.locator("#note"), "START ITS WORKER");
+  // Typing survives the periodic redraw, with the cursor where it was.
+  await page.click("#startInstruction");
+  await page.keyboard.type("begin w");
+  await page.keyboard.press("ArrowLeft");
+  await page.evaluate(() => { document.getElementById("startInstruction").marked = true; });
+  await page.waitForFunction(() => !document.getElementById("startInstruction").marked, null, { timeout: 8000 });
+  await page.keyboard.type("no");
+  assert.equal(await page.inputValue("#startInstruction"), "begin now");
+  // Text typed for one item does not appear on another.
+  await api("/api/items", item("alpha", "other", "light", { state: "parked", instruction: "" }));
+  await api("/api/items/alpha-other/activate", {});
+  await row(page, "alpha:other").click();
+  await expectText(page.locator("#status"), "alpha:other");
+  assert.equal(await page.inputValue("#startInstruction"), "");
+  await row(page, "alpha:later").click();
+  await expectText(page.locator("#status"), "alpha:later");
   await page.fill("#startInstruction", "begin now");
   await page.click("#note button:has-text('Start worker')");
   await expectText(terminal(page), "FAKE SESSION alpha:later");
