@@ -655,6 +655,46 @@ func TestSystemLoadIsTheSumOfItsMembers(t *testing.T) {
 	}
 }
 
+func TestSystemTakesTheStateOfItsMostActiveMember(t *testing.T) {
+	e := start(t, nil)
+	system := func(title, state string) {
+		e.mustPost("/api/items", m{"title": title, "kind": "system", "state": state, "weight": "", "value": "own-product",
+			"repo": "", "task": "", "dueDate": "", "dueHardness": "", "system": "", "waitingOn": "", "instruction": "", "reason": "", "draft": false})
+	}
+	system("Stack", "parked")
+	system("Shelf", "parked")
+	state := func(id string) (any, any) {
+		r := find(rows(e.board(), "items"), "id", id)
+		return r["state"], r["derivedState"]
+	}
+	if s, derived := state("shelf"); s != "parked" || derived != false {
+		t.Fatalf("a system without members: %v %v", s, derived)
+	}
+	e.mustPost("/api/items", with(item("alpha", "one", "light"), m{"system": "stack", "state": "parked", "instruction": ""}))
+	e.mustPost("/api/items", with(item("alpha", "two", "light"), m{"system": "stack", "state": "waiting", "waitingOn": "a reply", "instruction": ""}))
+	if s, derived := state("stack"); s != "waiting" || derived != true {
+		t.Fatalf("parked and waiting members: %v %v", s, derived)
+	}
+	e.mustPost("/api/items/alpha-one/activate", m{})
+	if s, _ := state("stack"); s != "active" {
+		t.Fatalf("with an active member: %v", s)
+	}
+	for _, action := range []string{"park", "activate", "wait"} {
+		if code, v := e.post("/api/items/stack/"+action, m{"on": "someone"}); code != 422 || !strings.Contains(fmt.Sprint(v["text"]), "takes its state from them") {
+			t.Errorf("%s on a system with members: %d %v", action, code, v)
+		}
+	}
+	data, _ := os.ReadFile(filepath.Join(e.data, "items", "stack.json"))
+	if !strings.Contains(string(data), `"state": "parked"`) {
+		t.Errorf("the stored system was rewritten: %s", data)
+	}
+	// Without members its own state applies and can be changed.
+	e.mustPost("/api/items/shelf/activate", m{})
+	if s, _ := state("shelf"); s != "active" {
+		t.Fatalf("a system without members after activate: %v", s)
+	}
+}
+
 func TestUndoRevertsAFiling(t *testing.T) {
 	e := start(t, nil)
 	e.mustPost("/api/items", with(item("alpha", "idea", "light"), m{"state": "parked", "instruction": ""}))

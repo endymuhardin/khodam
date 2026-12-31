@@ -124,7 +124,13 @@ type Row struct {
 	WaitingDays int `json:"waitingDays"`
 	// DueDays is the number of days until the due date.
 	DueDays int `json:"dueDays"`
+	// DerivedState is true for a system with members: its state is that of
+	// its most active member, not the one stored for it.
+	DerivedState bool `json:"derivedState"`
 }
+
+// activity orders the states a member can give its system.
+var activity = map[string]int{store.StateParked: 1, store.StateWaiting: 2, store.StateActive: 3}
 
 type Flag struct {
 	ID   string `json:"id"`
@@ -297,6 +303,9 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 			if other.System == b.Items[i].ID {
 				b.Items[i].Load += other.Load
 				b.Items[i].NeedsYou = b.Items[i].NeedsYou || other.NeedsYou
+				if !b.Items[i].DerivedState || activity[other.State] > activity[b.Items[i].State] {
+					b.Items[i].State, b.Items[i].Waiting, b.Items[i].DerivedState = other.State, nil, true
+				}
 			}
 		}
 	}
@@ -626,10 +635,28 @@ func (h *Harness) Sent(ctx context.Context, id, text string) (store.Item, error)
 	return it, err
 }
 
+// ownState refuses a change of state for a system that has members: its
+// state is derived from theirs.
+func (h *Harness) ownState(it store.Item) error {
+	if it.Kind != store.KindSystem {
+		return nil
+	}
+	items, _ := h.Store.Items()
+	for _, other := range items {
+		if other.System == it.ID && other.State != store.StateClosed {
+			return errors.New("a system with members takes its state from them; change the members")
+		}
+	}
+	return nil
+}
+
 // Activate moves a parked or waiting item to active.
 func (h *Harness) Activate(ctx context.Context, id, reason string) (store.Item, error) {
 	it, err := h.Store.Item(id)
 	if err != nil {
+		return it, err
+	}
+	if err := h.ownState(it); err != nil {
 		return it, err
 	}
 	if it.State != store.StateParked && it.State != store.StateWaiting {
@@ -689,6 +716,9 @@ func (h *Harness) Park(ctx context.Context, id, reason string) (store.Item, erro
 	if err != nil {
 		return it, err
 	}
+	if err := h.ownState(it); err != nil {
+		return it, err
+	}
 	if it.State != store.StateActive {
 		return it, fmt.Errorf("item is %s; only an active item is parked", it.State)
 	}
@@ -722,6 +752,9 @@ func (h *Harness) Wait(ctx context.Context, id, on string) (store.Item, error) {
 	}
 	if it.State == store.StateClosed {
 		return it, errors.New("item is closed")
+	}
+	if err := h.ownState(it); err != nil {
+		return it, err
 	}
 	if it.State == store.StateActive {
 		if err := h.handoff(ctx, it); err != nil {
@@ -1006,7 +1039,7 @@ func (h *Harness) Detail(ctx context.Context, id string) (Detail, error) {
 			if events[i].Type == "note" && len(d.Notes) < latestNotes {
 				d.Notes = append(d.Notes, events[i])
 			}
-			if stateEvents[events[i].Type] && d.StateSince == "" {
+			if stateEvents[events[i].Type] && d.StateSince == "" && !row.DerivedState {
 				d.StateSince = events[i].Time
 			}
 		}

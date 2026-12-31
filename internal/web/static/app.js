@@ -187,6 +187,7 @@ let selected = "coordinator"; // "coordinator" | "item:<id>" | "session:<session
 let detail = null; // detail of the selected item
 let creating = false;
 let adopting = false;
+let editing = false;
 const collapsed = { PARKED: true };
 const closedSystems = {};
 
@@ -230,6 +231,7 @@ function select(key) {
   selected = key;
   creating = false;
   adopting = false;
+  editing = false;
   detail = null;
   lostConnection = null;
   refresh();
@@ -257,7 +259,7 @@ function itemRow(row, child) {
   // A system carries the mark when a worker of one of its members runs.
   const workers = row.kind === "system" ? board.items.filter((r) => r.system === row.id).map((r) => r.worker) : [row.worker];
   const opts = { child, need: row.needsYou, draft: row.draft, fade: row.fade, run: workers.some((w) => w && w.running) };
-  if (row.state === "waiting") {
+  if (row.waiting) {
     opts.meta = row.waitingDays + " d";
     opts.metaTitle = "days since last contact";
   } else if (row.load > 0) {
@@ -283,13 +285,10 @@ function renderList() {
   const c = board.coordinator;
   list.appendChild(listRow("coordinator", "Coordinator", { pin: true, run: c && c.running, need: c && c.running && (c.status === "waiting" || c.state === "blocked") }));
 
-  // A system is listed where its most active member is, with all its
-  // members under it; without members, by its own state.
-  const section = (r) => {
-    if (r.kind !== "system") return r.state === "active" && r.needsYou && !r.system ? "NEEDS YOU" : r.state.toUpperCase();
-    const states = board.items.filter((m) => m.system === r.id).map((m) => m.state);
-    return (states.length ? ["active", "waiting", "parked"].find((s) => states.includes(s)) : r.state).toUpperCase();
-  };
+  // A system with members carries the state of its most active member and
+  // is listed there with all its members under it, under "Needs you" when
+  // one of them needs input.
+  const section = (r) => (r.state === "active" && r.needsYou ? "NEEDS YOU" : r.state.toUpperCase());
   const top = board.items.filter((r) => !r.system);
   for (const title of ["NEEDS YOU", "ACTIVE", "WAITING", "PARKED"]) {
     const rows = top.filter((r) => section(r) === title);
@@ -297,7 +296,7 @@ function renderList() {
     const count = board.items.filter((r) => r.kind !== "system" && section(r) === title).length;
     if (rows.length === 0 && title === "NEEDS YOU") continue;
     const h = el("h2", "toggle", (collapsed[title] ? "▸ " : "") + title + " (" + count + ")");
-    h.title = "Items in this state. A system is listed where its most active member is.";
+    h.title = "Items in this state. A system is listed where its most active member is, or under Needs you when a member needs input.";
     h.onclick = () => { collapsed[title] = !collapsed[title]; renderList(); };
     list.appendChild(h);
     if (collapsed[title]) continue;
@@ -436,7 +435,7 @@ function renderCentre() {
   } else if (worker) {
     setStatus(sel.name + "  ·  " + (worker.running ? "running in another terminal, not shown here" : "ended"));
   } else {
-    setStatus(sel.name + "  ·  " + (sel.kind === "item" ? sel.row.state + ", no worker" : "no session"));
+    setStatus(sel.name + "  ·  " + (sel.kind !== "item" ? "no session" : sel.row.state + (sel.row.kind === "system" ? "" : ", no worker")));
   }
 
   if (sel.kind === "coordinator") {
@@ -459,9 +458,9 @@ function renderCentre() {
   const known = detail && detail.item.id === row.id ? detail : null;
   const since = known && known.stateSince ? " since " + shortDate(known.stateSince) : "";
   const facts = [
-    row.state === "waiting"
+    row.waiting
       ? "Waiting on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)"
-      : label(row.state) + since,
+      : label(row.state) + (row.derivedState ? " (the state of its most active member)" : since),
     row.due ? "Due " + shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "No due date",
   ];
   noteSection(note, row.kind === "system" ? "SYSTEM" : "ITEM", facts.join("\n"));
@@ -560,6 +559,7 @@ function fieldsForm(spec, submitText, onSubmit, onCancel) {
         radio.type = "radio";
         radio.name = f.name;
         radio.value = option;
+        radio.checked = option === f.value;
         l.appendChild(radio);
         l.appendChild(document.createTextNode(" " + option));
         input.appendChild(l);
@@ -662,6 +662,37 @@ function renderAdoptForm(rec, worker) {
   }, () => { adopting = false; renderRecord(); }));
 }
 
+function renderEditForm(rec, row) {
+  rec.appendChild(el("h2", "", "EDIT"));
+  const spec = [{ name: "title", label: "Title", value: row.title }];
+  if (row.kind !== "system") spec.push({ name: "weight", label: "Weight", type: "choice", options: ["heavy", "light"], value: row.weight });
+  spec.push(
+    { name: "value", label: "Value", type: "select", options: board.values.map((v) => [v, label(v)]), value: row.value },
+    { name: "dueDate", label: "Due date (empty for none)", placeholder: "YYYY-MM-DD", value: row.due ? row.due.date : "" },
+    { name: "dueHardness", label: "If due: hard or soft", type: "choice", options: ["hard", "soft"], value: row.due ? row.due.hardness : "" },
+  );
+  if (row.draft) spec.push({ name: "draft", label: "Draft", type: "choice", options: ["still a draft", "confirmed"], value: "still a draft" });
+  rec.appendChild(fieldsForm(spec, "Save", async (v) => {
+    // Only what was changed is sent; the rest of the item stays.
+    const body = {};
+    if (v.title !== row.title) body.title = v.title;
+    if (row.kind !== "system" && v.weight !== row.weight) body.weight = v.weight;
+    if (v.value !== row.value) body.value = v.value;
+    if (v.dueDate === "") {
+      if (row.due) body.clearDue = true;
+    } else {
+      if (!row.due || v.dueDate !== row.due.date) body.dueDate = v.dueDate;
+      if (!row.due || v.dueHardness !== row.due.hardness) body.dueHardness = v.dueHardness;
+    }
+    if (v.draft === "confirmed") body.confirmed = true;
+    if (Object.keys(body).length === 0) throw new Error("Nothing was changed.");
+    const item = await postWithReason("/api/items/" + row.id + "/edit", body);
+    if (item === null) return;
+    editing = false;
+    await refresh();
+  }, () => { editing = false; renderRecord(); }));
+}
+
 function renderRecord() {
   const rec = $("record");
   rec.replaceChildren();
@@ -690,15 +721,18 @@ function renderRecord() {
   }
 
   const row = sel.row;
-  if (row.state === "active") {
+  head.appendChild(button("Edit", () => { editing = true; renderRecord(); }));
+  // A system with members takes its state from them and has no state buttons.
+  if (!row.derivedState && row.state === "active") {
     head.appendChild(button("Park", () => act("Park", () => postWithReason("/api/items/" + row.id + "/park", {}))));
-  } else {
+  } else if (!row.derivedState) {
     head.appendChild(button("Activate", () => act("Activate", () => postWithReason("/api/items/" + row.id + "/activate", {}))));
   }
-  if (row.draft) rec.appendChild(el("div", "draftNote", "Draft: weight, value and state were guessed. Correct the item file or tell the coordinator."));
+  if (row.draft) rec.appendChild(el("div", "draftNote", "Draft: weight, value and state were guessed. Edit corrects and confirms them."));
+  if (editing) return renderEditForm(rec, row);
   const dl = el("dl");
   if (row.title !== row.name) field(dl, "Title", row.title);
-  field(dl, "State", row.state + (row.waiting ? ", on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)" : ""));
+  field(dl, "State", row.state + (row.derivedState ? " (from its members)" : "") + (row.waiting ? ", on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)" : ""));
   field(dl, "Value", label(row.value));
   field(dl, "Weight", row.kind === "system" ? "load " + row.load + " (sum of its members)" : row.weight);
   field(dl, "Due", row.due ? shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "none", row.due && row.due.hardness === "hard" ? "due" : "");
@@ -717,7 +751,7 @@ function renderRecord() {
   }
 }
 
-$("newButton").onclick = () => { creating = !creating; adopting = false; renderRecord(); };
+$("newButton").onclick = () => { creating = !creating; adopting = false; editing = false; renderRecord(); };
 
 // ------------------------------------------------------------------- cycle
 
@@ -741,7 +775,7 @@ async function refresh() {
     renderList();
     renderCentre();
     // Leave a form the user is filling in alone.
-    if (!creating && !adopting) renderRecord();
+    if (!creating && !adopting && !editing) renderRecord();
   } catch (err) {
     setStatus("Cannot read the board: " + err.message, true);
   } finally {

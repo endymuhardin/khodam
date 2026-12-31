@@ -324,19 +324,32 @@ test("reaching the load limit asks for a reason and raises a banner that is dism
 
 test("systems expand to their members and carry the sum of their load", async (t) => {
   const { page, api } = await start(t);
-  // The system's own state is parked; it is listed where its most active member is.
+  // The system is stored as parked; with members it takes the state of its most active one.
   await api("/api/items", item("", "", "", { title: "Payment stack", kind: "system", state: "parked", instruction: "" }));
+  await api("/api/items", item("", "", "", { title: "Empty shelf", kind: "system", state: "parked", instruction: "" }));
+  await api("/api/items", item("", "", "", { title: "Quiet stack", kind: "system", state: "parked", instruction: "" }));
+  await api("/api/items", item("alpha", "docs", "light", { system: "quiet-stack" }));
   await api("/api/items", item("alpha", "gateway", "heavy", { system: "payment-stack" }));
   await api("/api/items", item("group/beta", "ledger", "light", { system: "payment-stack", instruction: "ASK which ledger" }));
   await api("/api/items", item("alpha", "refunds", "heavy", { system: "payment-stack", state: "parked", instruction: "" }));
   await page.reload();
   await expectText(page.locator("#list"), "Payment stack");
-  assert.deepEqual(await group(page, "ACTIVE"), ["▾ Payment stack", "alpha:gateway", "alpha:refunds", "beta:ledger"]);
+  // A member needs input, so the system is listed under Needs you with all its members.
+  assert.deepEqual(await group(page, "NEEDS YOU"), ["▾ Payment stack", "alpha:gateway", "alpha:refunds", "beta:ledger"]);
+  assert.deepEqual(await group(page, "ACTIVE"), ["▾ Quiet stack", "alpha:docs"]);
   // Headings count items by their own state, wherever they are listed.
+  await expectText(page.locator("#list h2"), "NEEDS YOU (1)");
   await expectText(page.locator("#list h2"), "ACTIVE (2)");
   await expectText(page.locator("#list h2"), "PARKED (1)");
   await page.locator("#list h2", { hasText: "PARKED" }).click();
-  assert.deepEqual(await group(page, "PARKED"), []);
+  assert.deepEqual(await group(page, "PARKED"), ["▾ Empty shelf"], "a system without members keeps its own state");
+  await row(page, "Empty shelf").click();
+  await page.locator("#record .itemHead button:has-text('Activate')").waitFor({ timeout: 8000 });
+  await row(page, "Quiet stack").click();
+  await expectText(page.locator("#record"), "active (from its members)");
+  await expectText(page.locator("#note"), "Active (the state of its most active member)");
+  await expectText(page.locator("#status"), "Quiet stack  ·  active");
+  assert.equal(await page.locator("#record .itemHead button", { hasText: /Park|Activate/ }).count(), 0, "no state buttons on a system with members");
   // Rows with a running worker carry a mark; so does their system.
   for (const [name, running] of [["Payment stack", true], ["alpha:gateway", true], ["beta:ledger", true], ["alpha:refunds", false]]) {
     assert.equal(/\brun\b/.test(await row(page, name).getAttribute("class")), running, name);
@@ -344,13 +357,61 @@ test("systems expand to their members and carry the sum of their load", async (t
   assert.equal(await row(page, "alpha:refunds").locator(".meta").innerText(), "parked");
   assert.equal(await row(page, "Payment stack").locator(".meta").innerText(), "▮▮▮");
   assert.match(await row(page, "beta:ledger").getAttribute("class"), /child.*need|need.*child/);
-  await expectText(page.locator("#load"), "Load 3/8");
+  await expectText(page.locator("#load"), "Load 4/8");
   await row(page, "Payment stack").click();
   await expectText(page.locator("#note"), "MEMBERS");
   await expectText(page.locator("#note"), "waiting on you");
   await row(page, "Payment stack").click(); // a second click folds it
   await row(page, "▸ Payment stack").waitFor({ timeout: 8000 });
-  assert.deepEqual(await group(page, "ACTIVE"), ["▸ Payment stack"]);
+  assert.deepEqual(await group(page, "NEEDS YOU"), ["▸ Payment stack"]);
+});
+
+test("Edit changes an item's fields and confirms a draft", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("", "", "light", { title: "Renew the domain", instruction: "", draft: true }));
+  await page.reload();
+  await row(page, "Renew the domain").click();
+  await expectText(page.locator("#record"), "Draft: weight, value and state were guessed.");
+  const edit = () => page.click("#record .itemHead button:has-text('Edit')");
+  const save = () => page.click("form.fields button:has-text('Save')");
+
+  await edit();
+  assert.equal(await page.inputValue("#f-title"), "Renew the domain");
+  assert.equal(await page.isChecked("input[name=weight][value=light]"), true);
+  assert.equal(await page.inputValue("#f-value"), "own-product");
+  await save();
+  await expectText(page.locator(".formError"), "Nothing was changed.");
+  await page.fill("#f-dueDate", "2031-05-05");
+  await save();
+  await expectText(page.locator(".formError"), "invalid due hardness");
+
+  await page.fill("#f-title", "Renew two domains");
+  await page.check("input[name=weight][value=heavy]");
+  await page.selectOption("#f-value", "obligation");
+  await page.check("input[name=dueHardness][value=hard]");
+  await page.check("input[name=draft][value=confirmed]");
+  await save();
+  await row(page, "Renew two domains").waitFor({ timeout: 8000 });
+  const record = page.locator("#record");
+  await expectText(record, "Obligation");
+  await expectText(record, "heavy");
+  await expectText(record, "5 May (hard, ");
+  await expectText(record, "edited: title:");
+  assert.equal(await record.locator(".draftNote").count(), 0);
+  assert.doesNotMatch(await row(page, "Renew two domains").getAttribute("class"), /draft/);
+  await expectText(page.locator("#load"), "Load 2/8");
+  const stored = (await api("/api/board")).items[0];
+  assert.equal(stored.id, "renew-the-domain", "the id stays");
+
+  // Emptying the date removes it; Cancel changes nothing.
+  await edit();
+  await page.fill("#f-dueDate", "");
+  await save();
+  await expectText(record, "due: 2031-05-05 hard -> none");
+  await edit();
+  await page.fill("#f-title", "Something else");
+  await page.click("form.fields button:has-text('Cancel')");
+  assert.equal((await api("/api/board")).items[0].title, "Renew two domains");
 });
 
 test("a session started by hand is listed as untracked while it runs and can be adopted", async (t) => {
