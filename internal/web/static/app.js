@@ -307,7 +307,7 @@ function renderList() {
     list.appendChild(h);
     if (!collapsed.UNTRACKED) {
       for (const w of board.untracked) {
-        list.appendChild(listRow("session:" + w.sessionId, w.name, { fade: w.running ? 0 : 3, need: w.running && (w.status === "waiting" || w.state === "blocked") }));
+        list.appendChild(listRow("session:" + w.sessionId, w.name, { need: w.status === "waiting" || w.state === "blocked" }));
       }
     }
   }
@@ -652,14 +652,8 @@ function renderRecord() {
   if (sel.kind === "session") {
     const w = sel.worker;
     head.appendChild(button("Adopt", () => { adopting = true; renderRecord(); }));
-    if (!w.running && w.attachable) {
-      head.appendChild(button("Remove", () => {
-        if (!window.confirm("Remove " + w.name + " from the list? Its conversation is kept by Claude Code.")) return;
-        act("Remove", () => post("/api/sessions/" + w.id + "/remove"));
-      }));
-    }
     const dl = el("dl");
-    field(dl, "State", w.running ? "running, started by hand" : "ended");
+    field(dl, "State", "running, started by hand");
     field(dl, "Folder", w.cwd);
     rec.appendChild(dl);
     rec.appendChild(el("h2", "", "NOTE"));

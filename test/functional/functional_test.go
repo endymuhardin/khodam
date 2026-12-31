@@ -559,18 +559,19 @@ func TestSessionStartedByHandIsUntrackedUntilAdopted(t *testing.T) {
 		t.Fatalf("after adoption: %v", b)
 	}
 
-	// An ended session that belongs to no item can be taken off the list;
-	// a running one cannot.
+	// A session that belongs to no item leaves the list when it ends. The
+	// adopted item keeps showing its ended worker.
 	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "scratch", "try something")
 	b = e.eventually("second session listed", func(b m) bool { return len(rows(b, "untracked")) == 1 })
-	short := rows(b, "untracked")[0]["id"].(string)
-	if code, _ := e.post("/api/sessions/"+short+"/remove", nil); code != 422 {
-		t.Fatalf("removing a running session: %d", code)
+	e.mustPost("/api/sessions/"+rows(b, "untracked")[0]["id"].(string)+"/stop", nil)
+	e.mustPost("/api/sessions/"+row["worker"].(m)["id"].(string)+"/stop", nil)
+	b = e.board()
+	if n := len(rows(b, "untracked")); n != 0 {
+		t.Fatalf("%d untracked sessions after the session ended: %v", n, b["untracked"])
 	}
-	e.mustPost("/api/sessions/"+short+"/stop", nil)
-	e.mustPost("/api/sessions/"+short+"/remove", nil)
-	if n := len(rows(e.board(), "untracked")); n != 0 {
-		t.Fatalf("%d untracked sessions after removal", n)
+	worker := find(rows(b, "items"), "id", "alpha-side-quest")["worker"].(m)
+	if worker["sessionId"] != sid || worker["running"] != false {
+		t.Fatalf("the adopted item's ended worker = %v", worker)
 	}
 }
 

@@ -313,7 +313,7 @@ test("systems expand to their members and carry the sum of their load", async (t
   assert.deepEqual(await group(page, "ACTIVE"), ["▸ Payment stack"]);
 });
 
-test("a session started by hand is listed as untracked and can be adopted", async (t) => {
+test("a session started by hand is listed as untracked while it runs and can be adopted", async (t) => {
   const e = await start(t);
   const { page } = e;
   execFileSync(path.join(binDir, "claude"), ["--bg", "--name", "side quest", "look around"], { cwd: path.join(e.workspace, "alpha"), env: e.env });
@@ -331,6 +331,14 @@ test("a session started by hand is listed as untracked and can be adopted", asyn
   assert.deepEqual(await group(page, "ACTIVE"), ["alpha:side-quest"]);
   assert.equal(await group(page, "UNTRACKED"), null);
   await expectText(page.locator("#load"), "Load 1/8");
+
+  // A session that belongs to no item leaves the list when it ends.
+  execFileSync(path.join(binDir, "claude"), ["--bg", "--name", "scratch", "try something"], { cwd: path.join(e.workspace, "alpha"), env: e.env });
+  await row(page, "scratch").waitFor({ timeout: 8000 });
+  const scratch = (await e.api("/api/board")).untracked[0];
+  execFileSync(path.join(binDir, "claude"), ["stop", scratch.id], { env: e.env });
+  await row(page, "scratch").waitFor({ state: "detached", timeout: 8000 });
+  assert.equal(await group(page, "UNTRACKED"), null);
 });
 
 test("waiting items show days waiting; filings can be undone from the overview", async (t) => {

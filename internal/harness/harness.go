@@ -308,8 +308,10 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 		return b.Deadlines[i].Date < b.Deadlines[j].Date
 	})
 
+	// An ended session that belongs to no item has nothing left to track.
+	// The list keeps ended sessions because an item shows its worker's result.
 	for _, s := range sessions {
-		if !claimed[s.SessionID] {
+		if !claimed[s.SessionID] && !s.Ended() {
 			b.Untracked = append(b.Untracked, *toWorker(s))
 		}
 	}
@@ -844,27 +846,6 @@ func (h *Harness) Adopt(ctx context.Context, sessionID string, n NewItem) (store
 	}
 	_, err = h.Store.Commit("adopt session as " + it.ID)
 	return it, err
-}
-
-// RemoveSession takes an ended session that belongs to no item off the list.
-func (h *Harness) RemoveSession(ctx context.Context, shortID string) error {
-	sessions, err := h.Sessions(ctx)
-	if err != nil {
-		return err
-	}
-	for _, s := range sessions {
-		if s.ID == shortID {
-			if !s.Ended() {
-				return errors.New("the session is still running; stop it first")
-			}
-			if err := h.Runner.Remove(ctx, shortID); err != nil {
-				return err
-			}
-			h.forgetSessions()
-			return nil
-		}
-	}
-	return fmt.Errorf("no session %q", shortID)
 }
 
 // StopWorker stops a background session without changing any item.

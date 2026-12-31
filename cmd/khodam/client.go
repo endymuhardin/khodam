@@ -101,10 +101,10 @@ func client(args []string) error {
 		_, err := a.call("POST", "/api/filed/"+url.PathEscape(rest[1])+"/undo", nil)
 		return err
 	case "session":
-		if len(rest) != 3 || (rest[1] != "stop" && rest[1] != "remove") {
-			return errors.New("usage: session stop|remove ID")
+		if len(rest) != 3 || rest[1] != "stop" {
+			return errors.New("usage: session stop ID")
 		}
-		_, err := a.call("POST", "/api/sessions/"+url.PathEscape(rest[2])+"/"+rest[1], nil)
+		_, err := a.call("POST", "/api/sessions/"+url.PathEscape(rest[2])+"/stop", nil)
 		return err
 	case "item":
 		return item(a, rest[1:])

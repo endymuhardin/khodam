@@ -191,11 +191,6 @@ func (s Server) sessionAction(w http.ResponseWriter, r *http.Request) {
 			fail(w, "stop session "+id, err)
 			return
 		}
-	case "remove":
-		if err := s.Harness.RemoveSession(r.Context(), id); err != nil {
-			fail(w, "remove session "+id, err)
-			return
-		}
 	case "adopt":
 		var req harness.NewItem
 		if !decode(w, r, &req) {
