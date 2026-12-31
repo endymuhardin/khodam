@@ -241,6 +241,7 @@ function workerText(worker) {
 function selection() {
   if (!board) return { kind: "none" };
   if (selected === "coordinator") return { kind: "coordinator", worker: board.coordinator, name: board.coordinatorName };
+  if (selected === "plan") return { kind: "plan", name: "Plan" };
   if (selected.startsWith("item:")) {
     const row = board.items.find((r) => r.id === selected.slice(5));
     if (row) return { kind: "item", row, worker: row.worker, name: row.name };
@@ -321,6 +322,7 @@ function renderList() {
   list.replaceChildren();
   const c = board.coordinator;
   list.appendChild(listRow("coordinator", "Coordinator", { pin: true, run: c && c.running, need: c && c.running && (c.status === "waiting" || c.state === "blocked") }));
+  list.appendChild(listRow("plan", "Plan", { pin: true }));
 
   // A system with members carries the state of its most active member and
   // is listed there with all its members under it, under "Needs you" when
@@ -493,6 +495,10 @@ function renderCentre() {
 
   closeSocket();
   showTerminal(false);
+  if (sel.kind === "plan") {
+    setStatus("Plan  ·  the next twelve months");
+    return renderPlan($("note"));
+  }
   const note = $("note");
   // The pane is redrawn at every refresh; what is being typed, and the
   // error of a failed start, are carried over.
@@ -598,6 +604,113 @@ function renderCentre() {
       }
     }
   }
+}
+
+// -------------------------------------------------------------------- plan
+
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const PLAN_MONTHS = 12;
+
+// monthNumber counts months from year 0, so that months subtract.
+function monthNumber(text) {
+  return Number(text.slice(0, 4)) * 12 + Number(text.slice(5, 7)) - 1;
+}
+
+function planText(plan) {
+  if (!plan) return "not placed";
+  const length = board.planLengths.find((l) => l.id === plan.length);
+  return "from " + MONTH_NAMES[Number(plan.earliest.slice(5, 7)) - 1] + " " + plan.earliest.slice(0, 4) + ", " + length.label;
+}
+
+// planSpan gives the columns an item covers: sure for its shortest length,
+// possible up to its longest. An item that is not active cannot start
+// before the current month; an active one is at least in the current month.
+function planSpan(row, first) {
+  const length = board.planLengths.find((l) => l.id === row.plan.length);
+  let from = monthNumber(row.plan.earliest) - first;
+  if (row.state !== "active") from = Math.max(from, 0);
+  let sure = from + length.minMonths;
+  if (row.state === "active") sure = Math.max(sure, 1);
+  return { from, sure, possible: Math.max(from + length.maxMonths, sure) };
+}
+
+function renderPlan(note) {
+  const scroll = [note.scrollTop, note.scrollLeft];
+  note.replaceChildren();
+  const first = monthNumber(board.now);
+  const items = board.items.filter((r) => r.kind !== "system");
+  const placed = items.filter((r) => r.plan);
+  const table = el("table");
+  table.id = "plan";
+  const head = el("tr");
+  head.appendChild(el("th"));
+  for (let i = 0; i < PLAN_MONTHS; i++) {
+    const m = (first + i) % 12;
+    head.appendChild(el("th", "", MONTH_NAMES[m] + (i === 0 || m === 0 ? " " + String(Math.floor((first + i) / 12)).slice(2) : "")));
+  }
+  table.appendChild(head);
+  const sure = new Array(PLAN_MONTHS).fill(0), possible = new Array(PLAN_MONTHS).fill(0);
+  const weightOf = (r) => (r.weight === "heavy" ? 2 : 1);
+  const dueMark = (td, r, i) => {
+    if (!r.due || monthNumber(r.due.date) - first !== i) return;
+    td.appendChild(el("span", r.due.hardness === "hard" ? "due" : "", r.due.hardness === "hard" ? "◆" : "◇"));
+    td.title = "due " + r.due.date + " (" + r.due.hardness + ")";
+  };
+  for (const value of board.values) {
+    const rows = placed.filter((r) => r.value === value);
+    if (rows.length === 0) continue;
+    const group = el("tr");
+    const th = el("th", "group", label(value).toUpperCase());
+    th.colSpan = PLAN_MONTHS + 1;
+    group.appendChild(th);
+    table.appendChild(group);
+    rows.sort((a, b) => planSpan(a, first).from - planSpan(b, first).from);
+    for (const r of rows) {
+      const span = planSpan(r, first);
+      const tr = el("tr", "placed");
+      const name = el("td", "name", r.name);
+      name.appendChild(el("span", "bars", "▮".repeat(weightOf(r))));
+      name.title = r.name + ": " + r.state + ", " + r.weight + ", " + planText(r.plan);
+      name.onclick = () => select("item:" + r.id);
+      tr.appendChild(name);
+      for (let i = 0; i < PLAN_MONTHS; i++) {
+        const td = el("td", i >= span.from && i < span.sure ? "sure" : i >= span.sure && i < span.possible ? "maybe" : "");
+        if (td.className === "sure") sure[i] += weightOf(r);
+        if (td.className !== "") possible[i] += weightOf(r);
+        dueMark(td, r, i);
+        tr.appendChild(td);
+      }
+      table.appendChild(tr);
+    }
+  }
+  // Per month: the load if every item planned there were active.
+  for (const [text, counts, title] of [
+    ["Load, likely", sure, "The load if every item in its solid months were active. The limit is " + board.limit + "."],
+    ["Load, at most", possible, "The same, counting the lighter months too."]]) {
+    const tr = el("tr", "sum");
+    const name = el("td", "name", text);
+    name.title = title;
+    tr.appendChild(name);
+    for (const n of counts) tr.appendChild(el("td", n >= board.limit ? "over" : "", n === 0 ? "" : String(n)));
+    table.appendChild(tr);
+  }
+  if (placed.length === 0) {
+    note.appendChild(el("div", "dim", "No item is placed yet. Edit an item and give it an earliest start and a length."));
+  } else {
+    note.appendChild(table);
+    note.appendChild(el("div", "dim", "\nSolid: the shortest it takes. Lighter: up to the longest. ◆ hard due date, ◇ soft. An item that is not active starts no earlier than this month."));
+  }
+  const rest = items.filter((r) => !r.plan);
+  note.appendChild(el("h3", "", "NOT PLACED (" + rest.length + ")"));
+  for (const value of board.values) {
+    for (const r of rest.filter((x) => x.value === value)) {
+      const line = el("div", "unplaced", label(value).padEnd(18) + r.state.padEnd(9) + r.weight.padEnd(6) + r.name + (r.due ? "   due " + r.due.date + " (" + r.due.hardness + ")" : ""));
+      line.onclick = () => select("item:" + r.id);
+      note.appendChild(line);
+    }
+  }
+  note.scrollTop = scroll[0];
+  note.scrollLeft = scroll[1];
 }
 
 // ------------------------------------------------------------------- right
@@ -765,6 +878,11 @@ function renderEditForm(rec, row) {
     { name: "dueDate", label: "Due date (empty for none)", placeholder: "YYYY-MM-DD", value: row.due ? row.due.date : "" },
     { name: "dueHardness", label: "If due: hard or soft", type: "choice", options: ["hard", "soft"], value: row.due ? row.due.hardness : "" },
   );
+  if (row.kind !== "system") spec.push(
+    { name: "planEarliest", label: "Plan: earliest start (empty for none)", placeholder: "YYYY-MM", value: row.plan ? row.plan.earliest : "" },
+    { name: "planLength", label: "If planned: " + board.planLengths.map((l) => l.id + " = " + l.label).join(", "), type: "choice",
+      options: board.planLengths.map((l) => l.id), value: row.plan ? row.plan.length : "" },
+  );
   if (row.draft) spec.push({ name: "draft", label: "Draft", type: "choice", options: ["still a draft", "confirmed"], value: "still a draft" });
   rec.appendChild(fieldsForm(spec, "Save", async (v) => {
     // Only what was changed is sent; the rest of the item stays.
@@ -777,6 +895,14 @@ function renderEditForm(rec, row) {
     } else {
       if (!row.due || v.dueDate !== row.due.date) body.dueDate = v.dueDate;
       if (!row.due || v.dueHardness !== row.due.hardness) body.dueHardness = v.dueHardness;
+    }
+    if (row.kind !== "system") {
+      if (v.planEarliest === "") {
+        if (row.plan) body.clearPlan = true;
+      } else {
+        if (!row.plan || v.planEarliest !== row.plan.earliest) body.planEarliest = v.planEarliest;
+        if (!row.plan || v.planLength !== row.plan.length) body.planLength = v.planLength;
+      }
     }
     if (v.draft === "confirmed") body.confirmed = true;
     if (Object.keys(body).length === 0) throw new Error("Nothing was changed.");
@@ -793,7 +919,7 @@ function renderRecord() {
   $("newButton").textContent = creating ? "Close" : "+ New";
   if (creating) return renderNewForm(rec);
   const sel = selection();
-  if (sel.kind === "coordinator") return renderOverview(rec);
+  if (sel.kind === "coordinator" || sel.kind === "plan") return renderOverview(rec);
 
   // Actions that change the item sit in the item's header. Stopping the
   // worker is in the bar above its terminal, beside the worker's name.
@@ -841,6 +967,7 @@ function renderRecord() {
   field(dl, "Value", label(row.value));
   field(dl, "Weight", row.kind === "system" ? "load " + row.load + " (sum of its members)" : row.weight);
   field(dl, "Due", row.due ? shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "none", row.due && row.due.hardness === "hard" ? "due" : "");
+  if (row.kind !== "system") field(dl, "Plan", planText(row.plan));
   if (row.system) field(dl, "System", row.system);
   if (row.repo) field(dl, "Repository", row.repo);
   if (row.kind !== "system") field(dl, "Worker", workerText(row.worker));

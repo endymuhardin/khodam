@@ -97,6 +97,16 @@ khodam -url http://127.0.0.1:7070 item send <id> -instruction "..."
 `-confirmed` removes the draft mark. The id does not change. Each edit is
 logged on the item and committed.
 
+`-earliest YYYY-MM` and `-length` place an item in the plan, a rough
+intention and not a deadline: the month it can start at the earliest, and
+about how long it takes, as `weeks` (under a month), `months` (2 to 5) or
+`long` (6 to 12). `-no-plan` takes it out. "Plan" in the page's list shows
+the next twelve months: each placed item as a bar from its start, solid
+for the shortest length and lighter up to the longest, hard and soft due
+dates as marks, and per month the load if every item planned there were
+active. An item that is not active starts no earlier than the current
+month.
+
 `item send` relays an instruction to the item's running worker. The server
 runs `claude --resume <session> "<text>"` in a pseudo-terminal, which hands
 the text, prefixed with "From the coordinator: ", to the running session as

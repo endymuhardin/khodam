@@ -20,7 +20,8 @@ const usage = `usage:
                              [-repo R -task T] [-due YYYY-MM-DD -hardness hard|soft] [-system ID] [-waiting-on WHO]
                              [-instruction TEXT] [-reason TEXT] [-draft]
   khodam -url URL item edit ID [-title T] [-weight heavy|light] [-value V] [-due YYYY-MM-DD] [-hardness hard|soft]
-                              [-no-due] [-confirmed] [-reason TEXT]    (changes only what is given; -confirmed removes the draft mark)
+                              [-no-due] [-earliest YYYY-MM] [-length weeks|months|long] [-no-plan] [-confirmed] [-reason TEXT]
+                              (changes only what is given; -confirmed removes the draft mark; -earliest and -length place it in the plan)
   khodam -url URL item activate ID [-reason TEXT]
   khodam -url URL item park ID [-reason TEXT]
   khodam -url URL item wait ID -on WHO

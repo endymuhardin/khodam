@@ -240,19 +240,20 @@ type Deadline struct {
 }
 
 type Board struct {
-	Now             string         `json:"now"`
-	CoordinatorName string         `json:"coordinatorName"`
-	Coordinator     *Worker        `json:"coordinator"`
-	Items           []Row          `json:"items"`
-	Untracked       []Worker       `json:"untracked"`
-	Load            int            `json:"load"`
-	Limit           int            `json:"limit"`
-	NextDeadline    *Deadline      `json:"nextDeadline"`
-	Deadlines       []Deadline     `json:"deadlines"`
-	Filed           []store.Filing `json:"filed"`
-	Flags           []Flag         `json:"flags"`
-	Problems        []string       `json:"problems"`
-	Values          []string       `json:"values"`
+	Now             string             `json:"now"`
+	CoordinatorName string             `json:"coordinatorName"`
+	Coordinator     *Worker            `json:"coordinator"`
+	Items           []Row              `json:"items"`
+	Untracked       []Worker           `json:"untracked"`
+	Load            int                `json:"load"`
+	Limit           int                `json:"limit"`
+	NextDeadline    *Deadline          `json:"nextDeadline"`
+	Deadlines       []Deadline         `json:"deadlines"`
+	Filed           []store.Filing     `json:"filed"`
+	Flags           []Flag             `json:"flags"`
+	Problems        []string           `json:"problems"`
+	Values          []string           `json:"values"`
+	PlanLengths     []store.PlanLength `json:"planLengths"`
 	// Usage is the Claude plan usage last reported by a session, nil when
 	// none has reported yet.
 	Usage *runner.Usage `json:"usage"`
@@ -330,7 +331,7 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 	}
 	b := Board{Now: now.Format(time.RFC3339), CoordinatorName: h.CoordinatorName(), Limit: LoadLimit,
 		Items: []Row{}, Untracked: []Worker{}, Deadlines: []Deadline{}, Filed: []store.Filing{}, Flags: []Flag{},
-		Problems: problems, Values: store.Values, Load: TotalLoad(items)}
+		Problems: problems, Values: store.Values, PlanLengths: store.PlanLengths, Load: TotalLoad(items)}
 	if b.Problems == nil {
 		b.Problems = []string{}
 	}
@@ -937,9 +938,21 @@ type Changes struct {
 	DueHardness *string `json:"dueHardness"`
 	// ClearDue removes the due date.
 	ClearDue bool `json:"clearDue"`
+	// PlanEarliest (YYYY-MM) and PlanLength place the item in the plan.
+	PlanEarliest *string `json:"planEarliest"`
+	PlanLength   *string `json:"planLength"`
+	// ClearPlan takes the item out of the plan.
+	ClearPlan bool `json:"clearPlan"`
 	// Confirmed removes the draft mark.
 	Confirmed bool   `json:"confirmed"`
 	Reason    string `json:"reason"`
+}
+
+func planText(p *store.Plan) string {
+	if p == nil {
+		return "none"
+	}
+	return "from " + p.Earliest + ", " + p.Length
 }
 
 func dueText(d *store.Due) string {
@@ -998,6 +1011,32 @@ func (h *Harness) Edit(id string, c Changes) (store.Item, error) {
 	}
 	if was, is := dueText(old.Due), dueText(it.Due); was != is {
 		changed = append(changed, "due: "+was+" -> "+is)
+	}
+	switch {
+	case c.ClearPlan && (c.PlanEarliest != nil || c.PlanLength != nil):
+		return it, errors.New("a plan is either cleared or set, not both")
+	case c.ClearPlan:
+		if it.Plan == nil {
+			return it, errors.New("item has no plan to clear")
+		}
+		it.Plan = nil
+	case c.PlanEarliest != nil || c.PlanLength != nil:
+		plan := store.Plan{}
+		if it.Plan != nil {
+			plan = *it.Plan
+		} else if c.PlanEarliest == nil || c.PlanLength == nil {
+			return it, errors.New("item has no plan; a plan needs both an earliest start and a length")
+		}
+		if c.PlanEarliest != nil {
+			plan.Earliest = *c.PlanEarliest
+		}
+		if c.PlanLength != nil {
+			plan.Length = *c.PlanLength
+		}
+		it.Plan = &plan
+	}
+	if was, is := planText(old.Plan), planText(it.Plan); was != is {
+		changed = append(changed, "plan: "+was+" -> "+is)
 	}
 	if c.Confirmed {
 		if !it.Draft {

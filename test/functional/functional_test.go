@@ -1223,6 +1223,32 @@ func TestEditChangesAnItemAfterCreation(t *testing.T) {
 	if due := row()["due"].(m); due["date"] != "2031-04-05" || due["hardness"] != "hard" {
 		t.Fatalf("due = %v", due)
 	}
+	// The plan: an earliest month and a coarse length, both needed at first.
+	refused("needs both an earliest start and a length", "-earliest", "2031-02")
+	refused("needs both an earliest start and a length", "-length", "months")
+	refused("invalid earliest start", "-earliest", "February", "-length", "months")
+	refused("invalid earliest start", "-earliest", "2031-13", "-length", "months")
+	refused("invalid plan length", "-earliest", "2031-02", "-length", "ages")
+	refused("no plan to clear", "-no-plan")
+	if out, err := edit("-earliest", "2031-02", "-length", "months"); err != nil {
+		t.Fatalf("set plan: %v\n%s", err, out)
+	}
+	if out, err := edit("-length", "long"); err != nil {
+		t.Fatalf("change length alone: %v\n%s", err, out)
+	}
+	if p := row()["plan"].(m); p["earliest"] != "2031-02" || p["length"] != "long" {
+		t.Fatalf("plan = %v", p)
+	}
+	if l := e.board()["planLengths"].([]any); len(l) != 3 || l[1].(m)["id"] != "months" || l[1].(m)["minMonths"].(float64) != 2 || l[1].(m)["maxMonths"].(float64) != 5 {
+		t.Fatalf("planLengths = %v", l)
+	}
+	refused("either cleared or set", "-no-plan", "-earliest", "2031-03")
+	if out, err := edit("-no-plan"); err != nil {
+		t.Fatalf("clear plan: %v\n%s", err, out)
+	}
+	if p, ok := row()["plan"]; ok {
+		t.Fatalf("plan after clearing = %v", p)
+	}
 	refused("either cleared or set", "-no-due", "-due", "2031-05-06")
 	if out, err := edit("-no-due"); err != nil {
 		t.Fatalf("clear due: %v\n%s", err, out)
@@ -1241,12 +1267,13 @@ func TestEditChangesAnItemAfterCreation(t *testing.T) {
 	refused("not a draft", "-confirmed")
 
 	out, _ := e.cli("item", "show", id)
-	for _, want := range []string{`title: \"Renew the domain\" -\u003e \"Renew two domains\"`, `due: none -\u003e 2031-03-04 soft`, `due: 2031-04-05 hard -\u003e none`, `draft confirmed`} {
+	for _, want := range []string{`title: \"Renew the domain\" -\u003e \"Renew two domains\"`, `due: none -\u003e 2031-03-04 soft`, `due: 2031-04-05 hard -\u003e none`, `draft confirmed`,
+		`plan: none -\u003e from 2031-02, months`, `plan: from 2031-02, long -\u003e none`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("item log lacks %s:\n%s", want, out)
 		}
 	}
-	if log := e.gitLog(); strings.Count(log, "khodam: edit "+id) != 5 {
+	if log := e.gitLog(); strings.Count(log, "khodam: edit "+id) != 8 {
 		t.Errorf("edits are not committed one by one:\n%s", log)
 	}
 

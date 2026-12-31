@@ -161,11 +161,13 @@ func item(a api, args []string) error {
 	}
 	if verb == "edit" {
 		// Only the flags that are given are sent; the rest of the item stays.
-		names := map[string]string{"title": "title", "weight": "weight", "value": "value", "due": "dueDate", "hardness": "dueHardness", "reason": "reason"}
+		names := map[string]string{"title": "title", "weight": "weight", "value": "value", "due": "dueDate", "hardness": "dueHardness", "reason": "reason",
+			"earliest": "planEarliest", "length": "planLength"}
 		for name := range names {
 			fs.String(name, "", "")
 		}
 		fs.Bool("no-due", false, "remove the due date")
+		fs.Bool("no-plan", false, "take the item out of the plan")
 		fs.Bool("confirmed", false, "remove the draft mark")
 		if err := fs.Parse(args[2:]); err != nil {
 			return err
@@ -178,6 +180,8 @@ func item(a api, args []string) error {
 			switch f.Name {
 			case "no-due":
 				body["clearDue"] = f.Value.String() == "true"
+			case "no-plan":
+				body["clearPlan"] = f.Value.String() == "true"
 			case "confirmed":
 				body["confirmed"] = f.Value.String() == "true"
 			default:

@@ -371,6 +371,57 @@ test("a start that fails keeps its error and the typed instruction on screen", a
   assert.equal(await page.inputValue("#startInstruction"), "begin now");
 });
 
+test("the plan shows placed items across twelve months, with load per month, and the rest as not placed", async (t) => {
+  const { page, api } = await start(t);
+  const month = (n) => {
+    const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + n);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+  };
+  const parked = (title, weight, value, extra) => api("/api/items", item("", "", weight, { title, value, state: "parked", instruction: "", ...extra }));
+  await parked("Payment hub", "heavy", "paid-delivery");
+  await parked("Learn the new framework", "light", "capacity-building", { dueDate: month(3) + "-10", dueHardness: "hard" });
+  await parked("Overdue start", "light", "capacity-building");
+  await parked("Tidy the garage", "light", "personal");
+  await api("/api/items", item("alpha", "tool", "heavy"));
+  await api("/api/items/payment-hub/edit", { planEarliest: month(2), planLength: "months" });
+  await api("/api/items/learn-the-new-framework/edit", { planEarliest: month(1), planLength: "weeks" });
+  await api("/api/items/overdue-start/edit", { planEarliest: month(-4), planLength: "weeks" });
+  await api("/api/items/alpha-tool/edit", { planEarliest: month(-9), planLength: "months" });
+  await page.reload();
+  await row(page, "Plan").click();
+  await expectText(page.locator("#status"), "Plan");
+  await page.locator("#plan").waitFor();
+  assert.equal(await page.locator("#plan tr").first().locator("th").count(), 13);
+  const cells = (name) => page.locator("#plan tr.placed", { hasText: name }).locator("td:not(.name)")
+    .evaluateAll((tds) => tds.map((td) => (td.className === "sure" ? "S" : td.className === "maybe" ? "m" : ".") + td.textContent).join(""));
+  assert.equal(await cells("Payment hub"), "..SSmmm.....", "sure for two months from its start, possible up to five");
+  assert.equal(await cells("Learn the new framework"), ".S..◆........", "the due date is marked in its month");
+  assert.equal(await cells("Overdue start"), "S...........", "one that is not active starts no earlier than this month");
+  assert.equal(await cells("alpha:tool"), "S...........", "an active item is at least in this month");
+  const groups = await page.locator("#plan th.group").allInnerTexts();
+  assert.deepEqual(groups, ["PAID DELIVERY", "OWN PRODUCT", "CAPACITY BUILDING"]);
+  const sum = (name) => page.locator("#plan tr.sum", { hasText: name }).locator("td:not(.name)").allInnerTexts();
+  assert.deepEqual(await sum("Load, likely"), ["3", "1", "2", "2", "", "", "", "", "", "", "", ""]);
+  assert.deepEqual(await sum("Load, at most"), ["3", "1", "2", "2", "2", "2", "2", "", "", "", "", ""]);
+  await expectText(page.locator("#note"), "NOT PLACED (1)");
+  await expectText(page.locator("#note .unplaced"), "Tidy the garage");
+
+  // The edit form places an item; a row in the plan opens the item.
+  await page.locator("#note .unplaced", { hasText: "Tidy the garage" }).click();
+  await expectText(page.locator("#record"), "not placed");
+  await page.locator("#record .itemHead button", { hasText: "Edit" }).click();
+  await page.fill("#f-planEarliest", month(5));
+  await page.check("#f-planLength input[value=long]");
+  await page.click("#record button:has-text('Save')");
+  await expectText(page.locator("#record"), "6 to 12 months");
+  await row(page, "Plan").click();
+  await page.locator("#plan tr.placed", { hasText: "Tidy the garage" }).waitFor();
+  assert.equal(await cells("Tidy the garage"), ".....SSSSSSm");
+  await expectText(page.locator("#note"), "NOT PLACED (0)");
+  await page.locator("#plan td.name", { hasText: "Payment hub" }).click();
+  await expectText(page.locator("#record .itemHead h1"), "Payment hub");
+});
+
 test("the right pane folds to a strip, gives its room to the terminal, and stays folded after a reload", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "quote", "light"));

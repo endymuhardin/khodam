@@ -65,6 +65,21 @@
   #note h3 { font-size: 11px; font-weight: normal; color: var(--dim); margin: 14px 0 3px; letter-spacing: .04em; }
   #note h3:first-child { margin-top: 0; }
   #note .itemNote { margin-bottom: 6px; }
+  #plan { border-collapse: collapse; white-space: nowrap; }
+  #plan th { font-weight: normal; color: var(--dim); text-align: center; padding: 2px 0; min-width: 44px; }
+  #plan th.group { text-align: left; padding-top: 10px; letter-spacing: .04em; font-size: 11px; }
+  #plan td { padding: 2px 0; text-align: center; border-left: 1px solid var(--line); }
+  #plan td.name { text-align: left; border-left: none; padding-right: 12px; max-width: 330px; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  #plan td.name:hover { background: var(--sel); }
+  #plan td.name .bars { margin-left: 6px; }
+  #plan td.sure { background: var(--fg); color: var(--bg); }
+  #plan td.maybe { background: var(--line); }
+  #plan tr.sum td { border-top: 1px solid var(--line); }
+  #plan tr.sum td.name { cursor: default; color: var(--dim); }
+  #plan .over { color: var(--due); }
+  #plan td.sure .due, #plan td.sure.due { color: var(--bg); }
+  .unplaced { cursor: pointer; }
+  .unplaced:hover { background: var(--sel); }
   #note form { display: grid; gap: 5px; max-width: 640px; margin-top: 6px; }
   #note textarea { min-height: 6em; }
 

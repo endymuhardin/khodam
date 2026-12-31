@@ -42,6 +42,47 @@ type Due struct {
 	Hardness string `json:"hardness"`
 }
 
+// Plan is a rough intention, not a deadline: the month the work can start
+// at the earliest, and about how long it takes.
+type Plan struct {
+	Earliest string `json:"earliest"`
+	Length   string `json:"length"`
+}
+
+// PlanLength is one coarse size of work, as a range of months.
+type PlanLength struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	MinMonths int    `json:"minMonths"`
+	MaxMonths int    `json:"maxMonths"`
+}
+
+// PlanLengths are the sizes a plan can have, shortest first.
+var PlanLengths = []PlanLength{
+	{"weeks", "under a month", 1, 1},
+	{"months", "2 to 5 months", 2, 5},
+	{"long", "6 to 12 months", 6, 12},
+}
+
+var monthPattern = regexp.MustCompile(`^\d{4}-\d{2}$`)
+
+func (p Plan) validate() error {
+	if !monthPattern.MatchString(p.Earliest) {
+		return fmt.Errorf("invalid earliest start %q: YYYY-MM", p.Earliest)
+	}
+	if _, err := time.Parse("2006-01", p.Earliest); err != nil {
+		return fmt.Errorf("invalid earliest start %q", p.Earliest)
+	}
+	var ids []string
+	for _, l := range PlanLengths {
+		if l.ID == p.Length {
+			return nil
+		}
+		ids = append(ids, l.ID)
+	}
+	return fmt.Errorf("invalid plan length %q: one of %s", p.Length, strings.Join(ids, ", "))
+}
+
 type Waiting struct {
 	On    string `json:"on"`
 	Since string `json:"since"`
@@ -57,6 +98,7 @@ type Item struct {
 	Weight    string   `json:"weight,omitempty"`
 	Value     string   `json:"value"`
 	Due       *Due     `json:"due,omitempty"`
+	Plan      *Plan    `json:"plan,omitempty"`
 	System    string   `json:"system,omitempty"`
 	Repo      string   `json:"repo,omitempty"`
 	Task      string   `json:"task,omitempty"`
@@ -119,6 +161,14 @@ func (it Item) Validate() error {
 		}
 		if it.Due.Hardness != "hard" && it.Due.Hardness != "soft" {
 			return fmt.Errorf("invalid due hardness %q: hard or soft", it.Due.Hardness)
+		}
+	}
+	if it.Plan != nil {
+		if it.Kind == KindSystem {
+			return errors.New("a system carries no plan; plan its members")
+		}
+		if err := it.Plan.validate(); err != nil {
+			return err
 		}
 	}
 	if (it.Repo == "") != (it.Task == "") {
