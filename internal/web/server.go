@@ -448,7 +448,8 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err != nil {
-				if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) {
+				// The terminal is closed here when the page leaves first.
+				if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) && !errors.Is(err, os.ErrClosed) {
 					slog.Error("read terminal", "id", id, "error", err)
 				}
 				return

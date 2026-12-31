@@ -223,6 +223,49 @@ test("/exit ends the session; the item stays and offers Resume", async (t) => {
   await expectText(page.locator("#status"), "idle");
 });
 
+test("a view lost while its session runs opens again by itself; one lost at once offers Reconnect", async (t) => {
+  const e = await start(t);
+  const { page, api } = e;
+  await api("/api/items", item("alpha", "steady", "light"));
+  await row(page, "alpha:steady").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:steady");
+  await typeInTerminal(page, "hello");
+  await expectText(terminal(page), "You said: hello");
+  const id = (await api("/api/board")).items[0].worker.id;
+  // Ending the attach client drops the view the way a sleeping laptop or a
+  // restarted server does: the session itself keeps running.
+  const dropView = () => execFileSync("pkill", ["-f", path.join(binDir, "claude") + " attach " + id]);
+  await new Promise((r) => setTimeout(r, 5500));
+  dropView();
+  // The new view starts from an empty terminal.
+  await page.waitForFunction(() => {
+    const text = document.querySelector("#term .xterm-rows").textContent;
+    return text.includes("FAKE SESSION alpha:steady") && !text.includes("You said: hello");
+  }, null, { timeout: 8000 });
+  assert.equal(await page.locator("#barButtons button:has-text('Reconnect')").count(), 0);
+  assert.equal((await api("/api/board")).items[0].worker.running, true);
+
+  dropView();
+  await page.locator("#barButtons button:has-text('Reconnect')").waitFor({ timeout: 8000 });
+  await expectText(page.locator("#status"), "closed while it is still running");
+  await page.click("#barButtons button:has-text('Reconnect')");
+  await expectText(terminal(page), "FAKE SESSION alpha:steady");
+});
+
+test("a board request that gets no answer does not stop the page", async (t) => {
+  const e = await start(t);
+  const { page, api } = e;
+  await expectText(terminal(page), "FAKE SESSION notes:coordinator");
+  const held = [];
+  await page.route("**/api/board", (route) => { held.push(route); });
+  // The page gives a request up after eight seconds.
+  await page.locator("#status").filter({ hasText: "Cannot read the board" }).waitFor({ timeout: 15000 });
+  await page.unroute("**/api/board");
+  for (const route of held) await route.abort().catch(() => {});
+  await api("/api/items", item("alpha", "after", "light"));
+  await row(page, "alpha:after").waitFor({ timeout: 8000 });
+});
+
 test("parking a hard deadline asks why; the parked item shows its handoff note", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "report", "heavy", { dueDate: "2031-05-05", dueHardness: "hard" }));

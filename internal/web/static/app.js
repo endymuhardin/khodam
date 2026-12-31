@@ -32,6 +32,13 @@ let socket = null;
 let attachedId = null; // short id of the session shown in the terminal
 let lostConnection = null; // short id whose view closed while it still runs
 let endedHere = null; // short id whose session ended in this view; not attached again until Resume
+// A view that had lasted this long before it was lost is opened again by
+// itself, as after the laptop slept or the server restarted. One lost sooner
+// offers Reconnect, so a view that cannot stay open is not retried forever.
+const STEADY_VIEW_MS = 5000;
+// A request that gets no answer is given up after this long; the next poll
+// tries again.
+const REQUEST_LIMIT_MS = 8000;
 
 function sendResize() {
   if (socket && socket.readyState === WebSocket.OPEN) {
@@ -61,16 +68,18 @@ function attach(worker) {
   term.reset();
   const ws = new WebSocket("ws://" + location.host + "/ws/attach?id=" + encodeURIComponent(worker.id));
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { sendResize(); term.focus(); };
+  let opened = null;
+  ws.onopen = () => { opened = Date.now(); sendResize(); term.focus(); };
   ws.onmessage = (e) => term.write(new Uint8Array(e.data));
   ws.onclose = async (e) => {
     if (socket !== ws) return;
     socket = null;
     attachedId = null;
     // "session ended" is expected. Anything else while the session still
-    // runs is a lost connection and offers Reconnect.
+    // runs is a lost connection: the next refresh that reaches the server
+    // opens a steady view again, and offers Reconnect for any other.
     if (e.reason === "session ended") endedHere = worker.id;
-    else lostConnection = worker.id;
+    else if (opened === null || Date.now() - opened < STEADY_VIEW_MS) lostConnection = worker.id;
     await refresh();
   };
   socket = ws;
@@ -763,12 +772,12 @@ async function refresh() {
   if (refreshing) { refreshAgain = true; return; }
   refreshing = true;
   try {
-    const res = await fetch("/api/board");
+    const res = await fetch("/api/board", { signal: AbortSignal.timeout(REQUEST_LIMIT_MS) });
     if (!res.ok) throw new Error(await res.text());
     board = await res.json();
     const sel = selection();
     if (sel.kind === "item") {
-      const d = await fetch("/api/items/" + encodeURIComponent(sel.row.id));
+      const d = await fetch("/api/items/" + encodeURIComponent(sel.row.id), { signal: AbortSignal.timeout(REQUEST_LIMIT_MS) });
       detail = d.ok ? await d.json() : null;
     }
     renderTop();
