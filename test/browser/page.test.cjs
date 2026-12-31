@@ -353,6 +353,24 @@ test("an item without a worker shows its state, due date and newest notes", asyn
   await expectText(note, "Waiting on the embassy since ");
 });
 
+test("a start that fails keeps its error and the typed instruction on screen", async (t) => {
+  const { page, api } = await start(t, (e) => fs.writeFileSync(path.join(e.workspace, "alpha", ".untrusted"), ""));
+  await api("/api/items", item("alpha", "later", "light", { state: "parked", instruction: "" }));
+  await api("/api/items/alpha-later/activate", {});
+  await page.reload();
+  await row(page, "alpha:later").click();
+  await page.fill("#startInstruction", "begin now");
+  await page.click("#note button:has-text('Start worker')");
+  await expectText(page.locator("#startError"), "Workspace not trusted");
+  // Still there after the pane has been redrawn twice.
+  for (let i = 0; i < 2; i++) {
+    await page.evaluate(() => { document.getElementById("startError").marked = true; });
+    await page.waitForFunction(() => !document.getElementById("startError").marked, null, { timeout: 8000 });
+  }
+  await expectText(page.locator("#startError"), "Workspace not trusted");
+  assert.equal(await page.inputValue("#startInstruction"), "begin now");
+});
+
 test("the right pane folds to a strip, gives its room to the terminal, and stays folded after a reload", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "quote", "light"));

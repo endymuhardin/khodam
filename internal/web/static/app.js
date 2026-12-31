@@ -494,9 +494,11 @@ function renderCentre() {
   closeSocket();
   showTerminal(false);
   const note = $("note");
-  // The pane is redrawn at every refresh; what is being typed is carried over.
+  // The pane is redrawn at every refresh; what is being typed, and the
+  // error of a failed start, are carried over.
   const old = $("startInstruction");
   const typed = old && { item: old.dataset.item, text: old.value, focused: document.activeElement === old,
+    error: $("startError").textContent,
     start: old.selectionStart, end: old.selectionEnd, height: old.style.height };
   note.replaceChildren();
 
@@ -571,20 +573,25 @@ function renderCentre() {
     text.id = "startInstruction";
     text.dataset.item = row.id;
     const error = el("div", "formError");
+    error.id = "startError";
     form.appendChild(text);
     form.appendChild(el("button", "", "Start worker"));
     form.appendChild(error);
     form.onsubmit = async (e) => {
       e.preventDefault();
+      // A redraw may have replaced the form while the request ran.
+      const show = (message) => { const now = $("startError"); if (now) now.textContent = message; };
+      show("");
       try {
         await post("/api/items/" + row.id + "/start", { instruction: text.value });
         await refresh();
-      } catch (err) { error.textContent = err.message; }
+      } catch (err) { show(err.message); }
     };
     note.appendChild(form);
     if (typed && typed.item === row.id) {
       text.value = typed.text;
       text.style.height = typed.height;
+      error.textContent = typed.error;
       if (typed.focused) {
         text.focus();
         text.setSelectionRange(typed.start, typed.end);
