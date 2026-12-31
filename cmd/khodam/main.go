@@ -3,12 +3,17 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"time"
+
+	"khodam/internal/runner"
 )
 
 const usage = `usage:
-  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -coordinator-repo REPO
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -coordinator-repo REPO
   khodam -url http://127.0.0.1:PORT board
   khodam -url URL item show ID
   khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked
@@ -26,6 +31,7 @@ const usage = `usage:
   khodam -url URL item sent ID -text TEXT           (logs an instruction already delivered by a session message)
   khodam -url URL session stop ID
   khodam -url URL undo HASH
+  khodam statusline -out FILE    (status line command of started sessions: records the plan usage it is given)
 `
 
 func main() {
@@ -36,6 +42,8 @@ func main() {
 	var err error
 	if os.Args[1] == "serve" {
 		err = serve(os.Args[2:])
+	} else if os.Args[1] == "statusline" {
+		err = statusLine(os.Args[2:])
 	} else {
 		err = client(os.Args[1:])
 	}
@@ -43,4 +51,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "khodam:", err)
 		os.Exit(1)
 	}
+}
+
+// statusLine is run by Claude Code as a session's status line command.
+func statusLine(args []string) error {
+	fs := flag.NewFlagSet("statusline", flag.ContinueOnError)
+	out := fs.String("out", "", "file to write the plan usage to (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("-out is required")
+	}
+	text, err := runner.RecordUsage(os.Stdin, *out, time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Println(text)
+	return nil
 }

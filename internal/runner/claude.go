@@ -36,6 +36,10 @@ type Claude struct {
 	Workspace string
 	// ProjectsDir is where the runner keeps its transcripts.
 	ProjectsDir string
+	// Self is this program's executable and UsageFile the file in which
+	// started sessions report the plan's usage through `Self statusline`.
+	Self      string
+	UsageFile string
 }
 
 var (
@@ -209,7 +213,11 @@ func (c Claude) start(ctx context.Context, repo, task, instruction string) (stri
 			return "", fmt.Errorf("a worker named %q is already running (%s)", name, s.ID)
 		}
 	}
-	out, err := c.run(ctx, dir, "--bg", "--name", name, instruction)
+	settings, err := c.statusLineSettings()
+	if err != nil {
+		return "", err
+	}
+	out, err := c.run(ctx, dir, "--bg", "--name", name, "--settings", settings, instruction)
 	if err != nil {
 		return "", err
 	}

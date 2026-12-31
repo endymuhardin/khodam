@@ -110,7 +110,7 @@ func start(t *testing.T, prepare func(e *env)) *env {
 
 	var log bytes.Buffer
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
-		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
+		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
 	cmd.Env = e.environ
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -324,6 +324,61 @@ func TestInvalidItemsAreRefusedWithTheReason(t *testing.T) {
 	e.mustPost("/api/items", item("alpha", "a", "light"))
 	if code, v := e.post("/api/items", item("alpha", "a", "light")); code != 422 || !strings.Contains(fmt.Sprint(v["text"]), "already exists") {
 		t.Fatalf("duplicate: %d %v", code, v)
+	}
+}
+
+func TestPlanUsageIsReportedByStartedSessions(t *testing.T) {
+	e := start(t, nil)
+	file := filepath.Join(e.root, "usage.json")
+	// The coordinator was started with the status line command and has reported.
+	u := e.board()["usage"].(m)
+	five, seven := u["fiveHour"].(m), u["sevenDay"].(m)
+	now := float64(time.Now().Unix())
+	if five["usedPercentage"] != 23.5 || seven["usedPercentage"] != 41.2 || five["resetsAt"].(float64) < now || now-u["reportedAt"].(float64) > 30 {
+		t.Fatalf("usage = %v", u)
+	}
+
+	statusLine := func(input string, args ...string) (string, error) {
+		cmd := exec.Command(filepath.Join(binDir, "khodam"), append([]string{"statusline"}, args...)...)
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	before, _ := os.ReadFile(file)
+	// Before a session's first reply the runner gives no usage: nothing is written.
+	if out, err := statusLine(`{"session_id":"x"}`, "-out", file); err != nil || out != "" {
+		t.Fatalf("input without usage: %v %q", err, out)
+	}
+	if after, _ := os.ReadFile(file); string(after) != string(before) {
+		t.Fatalf("input without usage rewrote the file: %s", after)
+	}
+	if out, err := statusLine("not json", "-out", file); err == nil || !strings.Contains(out, "status line input") {
+		t.Fatalf("invalid input: %v %q", err, out)
+	}
+	if out, err := statusLine(`{}`); err == nil || !strings.Contains(out, "-out is required") {
+		t.Fatalf("without -out: %v %q", err, out)
+	}
+	// A window whose reset time has passed is not shown any more.
+	past, future := time.Now().Add(-time.Minute).Unix(), time.Now().Add(time.Hour).Unix()
+	out, err := statusLine(fmt.Sprintf(`{"rate_limits":{"five_hour":{"used_percentage":96,"resets_at":%d},"seven_day":{"used_percentage":80.4,"resets_at":%d}}}`, past, future), "-out", file)
+	if err != nil || out != "5h 96% · 7d 80%" {
+		t.Fatalf("status line text: %v %q", err, out)
+	}
+	u = e.board()["usage"].(m)
+	if u["fiveHour"] != nil || u["sevenDay"].(m)["usedPercentage"] != 80.4 {
+		t.Fatalf("usage after a reset = %v", u)
+	}
+	// A file that cannot be read is reported, not hidden.
+	os.WriteFile(file, []byte("{broken"), 0o644)
+	b := e.board()
+	if b["usage"] != nil || !strings.Contains(fmt.Sprint(b["problems"]), "Claude usage") {
+		t.Fatalf("broken usage file: usage %v problems %v", b["usage"], b["problems"])
+	}
+	// No report yet is not a problem.
+	os.Remove(file)
+	b = e.board()
+	if b["usage"] != nil || len(b["problems"].([]any)) != 0 {
+		t.Fatalf("no usage file: usage %v problems %v", b["usage"], b["problems"])
 	}
 }
 
@@ -1134,7 +1189,7 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, "up"), 0o755)
 	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
 	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
-		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
+		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
 	try := func(change func(map[string]string)) string {
 		args := []string{"serve"}
 		set := map[string]string{}

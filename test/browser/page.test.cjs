@@ -63,7 +63,7 @@ async function start(t, prepare) {
   e.env = { ...process.env, HOME: e.home, PATH: binDir + ":" + process.env.PATH, FAKE_CLAUDE_STATE: path.join(root, "sessions.json") };
   let log = "";
   const server = spawn(path.join(binDir, "khodam"), ["serve", "-listen", "127.0.0.1:" + port, "-workspace", e.workspace, "-data", e.data,
-    "-uploads", path.join(root, "uploads"), "-uploads-keep", "1h", "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md")], { env: e.env });
+    "-uploads", path.join(root, "uploads"), "-uploads-keep", "1h", "-usage", path.join(root, "usage.json"), "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md")], { env: e.env });
   server.stdout.on("data", (d) => { log += d; });
   server.stderr.on("data", (d) => { log += d; });
 
@@ -132,6 +132,11 @@ test("opens on the coordinator with its session and the overview", async (t) => 
   const overview = await page.locator("#record").innerText();
   for (const heading of ["Overview", "DEADLINES, NEXT 14 DAYS", "WAITING ON OTHERS", "FILED TODAY"]) assert.ok(overview.includes(heading), heading);
   assert.equal(await page.title(), "Khodam");
+  // The coordinator's session reported the plan usage when it started.
+  const usage = await page.locator("#usage").innerText();
+  assert.match(usage, /Claude\s+5h 24% to \d\d:\d\d\s+·\s+7d 41% to \d+ [A-Z][a-z]{2} \d\d:\d\d\s+·\s+(just now|1 min ago)/, usage);
+  const box = await page.locator("#usage").boundingBox();
+  assert.ok(box.x + box.width > 1500 - 20, "usage sits at the right edge of the top bar");
   assert.equal(await page.locator("#favicon").getAttribute("href"), "favicon.svg");
   for (const icon of ["favicon.svg", "favicon-need.svg"]) {
     assert.equal(await page.evaluate(async (u) => (await fetch(u)).headers.get("Content-Type"), icon), "image/svg+xml", icon);

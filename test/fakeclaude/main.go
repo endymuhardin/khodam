@@ -9,6 +9,9 @@
 //	contains "WORK"   the session is working
 //	contains "OLD3D"  the user's last input is dated three days ago
 //
+// A status line command given with --settings is run once, the way the real
+// runner runs it, with plan usage of 23.5 and 41.2 percent on its input.
+//
 // Typed into an attached session:
 //
 //	/ask   the session starts waiting on the user
@@ -23,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -127,8 +131,12 @@ func main() {
 		fmt.Println(string(data))
 
 	case args[0] == "--bg":
+		if len(args) == 6 && args[3] == "--settings" {
+			runStatusLine(args[4])
+			args = append(args[:3], args[5])
+		}
 		if len(args) != 4 || args[1] != "--name" {
-			fail("usage: --bg --name NAME INSTRUCTION")
+			fail("usage: --bg --name NAME [--settings JSON] INSTRUCTION")
 		}
 		cwd, _ := os.Getwd()
 		if _, err := os.Stat(filepath.Join(cwd, ".untrusted")); err == nil {
@@ -213,6 +221,25 @@ func main() {
 
 	default:
 		fail("fakeclaude: unsupported command %v", args)
+	}
+}
+
+func runStatusLine(settings string) {
+	var s struct {
+		StatusLine struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+		} `json:"statusLine"`
+	}
+	if err := json.Unmarshal([]byte(settings), &s); err != nil || s.StatusLine.Type != "command" || s.StatusLine.Command == "" {
+		fail("fakeclaude: --settings without a status line command: %s", settings)
+	}
+	now := time.Now().Unix()
+	cmd := exec.Command("sh", "-c", s.StatusLine.Command)
+	cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"session_id":"x","rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":%d},"seven_day":{"used_percentage":41.2,"resets_at":%d}}}`,
+		now+3600, now+3*86400))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fail("fakeclaude: status line command: %v: %s", err, out)
 	}
 }
 

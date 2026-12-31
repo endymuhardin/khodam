@@ -349,6 +349,32 @@ function renderTop() {
     $("deadline").appendChild(el("span", "dim", "No hard deadline on any open item"));
   }
 
+  // Claude plan usage: amber from 75 percent, red from 90.
+  const usage = $("usage");
+  usage.replaceChildren(document.createTextNode("Claude  "));
+  if (!board.usage) {
+    usage.appendChild(el("span", "dim", "usage not reported yet"));
+  } else {
+    const now = new Date(board.now);
+    const windows = [["5h", board.usage.fiveHour], ["7d", board.usage.sevenDay]];
+    windows.forEach(([name, w], i) => {
+      if (i > 0) usage.appendChild(document.createTextNode("  ·  "));
+      if (!w) {
+        usage.appendChild(el("span", "dim", name + " no figure since its reset"));
+        return;
+      }
+      const resets = new Date(w.resetsAt * 1000);
+      const sameDay = resets.toDateString() === now.toDateString();
+      const when = (sameDay ? "" : resets.getDate() + " " + MONTHS[resets.getMonth()] + " ") +
+        String(resets.getHours()).padStart(2, "0") + ":" + String(resets.getMinutes()).padStart(2, "0");
+      usage.appendChild(el("span", w.usedPercentage >= 90 ? "full" : w.usedPercentage >= 75 ? "high" : "", name + " " + Math.round(w.usedPercentage) + "%"));
+      usage.appendChild(el("span", "dim", " to " + when));
+    });
+    const reported = new Date(board.usage.reportedAt * 1000);
+    const minutes = Math.max(0, Math.round((now - reported) / 60000));
+    usage.appendChild(el("span", "dim", "  ·  " + (minutes < 1 ? "just now" : minutes < 60 ? minutes + " min ago" : Math.floor(minutes / 60) + " h ago")));
+  }
+
   const flags = $("flags");
   flags.replaceChildren();
   for (const f of board.flags) {

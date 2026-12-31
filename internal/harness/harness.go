@@ -42,6 +42,7 @@ type Runner interface {
 	Activity(sessionID string) (runner.Activity, error)
 	LateDays(since time.Time, hour int, loc *time.Location) (map[string]bool, error)
 	RepoOf(cwd string) string
+	Usage(now time.Time) (*runner.Usage, error)
 }
 
 type Harness struct {
@@ -159,6 +160,9 @@ type Board struct {
 	Flags           []Flag         `json:"flags"`
 	Problems        []string       `json:"problems"`
 	Values          []string       `json:"values"`
+	// Usage is the Claude plan usage last reported by a session, nil when
+	// none has reported yet.
+	Usage *runner.Usage `json:"usage"`
 }
 
 // Name is how an item is shown: its worker name when it has one.
@@ -236,6 +240,9 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 		Problems: problems, Values: store.Values, Load: TotalLoad(items)}
 	if b.Problems == nil {
 		b.Problems = []string{}
+	}
+	if b.Usage, err = h.Runner.Usage(now); err != nil {
+		b.Problems = append(b.Problems, "Claude usage: "+err.Error())
 	}
 
 	claimed := map[string]bool{}

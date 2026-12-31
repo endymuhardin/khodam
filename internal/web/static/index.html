@@ -25,6 +25,8 @@
   .due { color: var(--due); }
 
   #top { display: flex; gap: 28px; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+  #usage { margin-left: auto; white-space: nowrap; }
+  #usage .high { color: var(--need); } #usage .full { color: var(--due); }
   .bars { letter-spacing: 1px; font-size: 11px; }
   .bars .empty { color: var(--line); }
   #load.calm .bars { color: var(--ok); }
@@ -100,6 +102,7 @@
 <div id="top">
   <div id="load" title="Weighted load of the active items: heavy 2, light 1. Green up to 4, amber from 5 to 7, red at 8."></div>
   <div id="deadline"></div>
+  <div id="usage" title="Claude plan usage as last reported by a session started here: the 5-hour and the 7-day window, each with when it resets."></div>
 </div>
 <div id="flags"></div>
 <div id="problems" hidden></div>

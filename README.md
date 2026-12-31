@@ -24,7 +24,8 @@ sessions across repositories.
 make build
 ./khodam serve -listen 127.0.0.1:7070 -workspace ~/workspace \
   -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
-  -uploads-keep 24h -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
+  -uploads-keep 24h -usage /path/to/existing/dir/usage.json \
+  -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
 ```
 
 Every setting is required; there are no defaults.
@@ -45,6 +46,12 @@ Every setting is required; there are no defaults.
   every minute, or every `-uploads-keep` if that is shorter. Only files the
   app stored are removed. The session's conversation keeps its own copy of
   an image it has read.
+- `-usage`: file in an existing directory outside any repository. Claude
+  Code gives a plan's usage (5-hour and 7-day window) only to a session's
+  status line command, so every session started here gets
+  `khodam statusline -out <file>` as that command, passed with
+  `--settings`; it writes the figures to the file and the page shows them
+  at the top right. Sessions started before this setting do not report.
 - `-coordinator-repo`: repository, relative to the workspace, in which the
   coordinator session `<repo>:coordinator` runs.
 - `-coordinator-instructions`: file the coordinator is told to read when it

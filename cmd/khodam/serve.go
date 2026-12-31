@@ -41,6 +41,7 @@ func serve(args []string) error {
 	data := fs.String("data", "", "existing directory inside a git repository for item files and logs (required)")
 	uploads := fs.String("uploads", "", "existing directory, outside any repository, for images dropped into the page (required)")
 	uploadsKeep := fs.String("uploads-keep", "", "how long a stored image is kept before it is removed, e.g. 24h (required)")
+	usageFile := fs.String("usage", "", "file, in an existing directory outside any repository, in which sessions report the Claude plan's usage (required)")
 	coordinatorRepo := fs.String("coordinator-repo", "", "repository the coordinator session lives in, relative to the workspace (required)")
 	coordinatorFile := fs.String("coordinator-instructions", "", "file with the coordinator's instructions (required)")
 	if err := fs.Parse(args); err != nil {
@@ -79,6 +80,14 @@ func serve(args []string) error {
 	if keep <= 0 {
 		return fmt.Errorf("-uploads-keep %q must be longer than zero", *uploadsKeep)
 	}
+	if *usageFile == "" {
+		return errors.New("-usage is required")
+	}
+	usageDir, err := existingDir("usage", filepath.Dir(*usageFile))
+	if err != nil {
+		return fmt.Errorf("the directory of %w", err)
+	}
+	usagePath := filepath.Join(usageDir, filepath.Base(*usageFile))
 	if *coordinatorRepo == "" {
 		return errors.New("-coordinator-repo is required")
 	}
@@ -108,7 +117,8 @@ func serve(args []string) error {
 		return err
 	}
 
-	claude := runner.Claude{Bin: bin, Workspace: workspaceDir, ProjectsDir: filepath.Join(home, ".claude", "projects")}
+	claude := runner.Claude{Bin: bin, Workspace: workspaceDir, ProjectsDir: filepath.Join(home, ".claude", "projects"),
+		Self: self, UsageFile: usagePath}
 	st := store.Store{Dir: dataDir}
 	if err := st.Init(); err != nil {
 		return err
