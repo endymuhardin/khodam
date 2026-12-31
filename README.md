@@ -14,7 +14,7 @@ sessions across repositories.
 - The top bar shows the weighted load of the active items (heavy 2, light 1)
   against a limit of 8, and the nearest hard deadline.
 - Two flags are raised as a banner, each dismissed once: load at the limit,
-  and three consecutive evenings with input after 21:00.
+  and three consecutive evenings with input after 22:00.
 - A reason is asked for only on a trade-off: an activation that brings the
   load to the limit, or parking an item with a hard deadline.
 

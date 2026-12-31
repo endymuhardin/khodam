@@ -895,12 +895,20 @@ func lateEvenings(days ...int) func(e *env) {
 		var lines []string
 		for _, ago := range days {
 			day := time.Now().AddDate(0, 0, -ago)
-			at := time.Date(day.Year(), day.Month(), day.Day(), 21, 40, 0, 0, time.Local)
+			at := time.Date(day.Year(), day.Month(), day.Day(), 22, 10, 0, 0, time.Local)
 			early := time.Date(day.Year(), day.Month(), day.Day(), 10, 0, 0, 0, time.Local)
 			for _, ts := range []time.Time{early, at} {
 				line, _ := json.Marshal(m{"type": "user", "timestamp": ts.UTC().Format(time.RFC3339Nano), "message": m{"role": "user", "content": "still at it"}})
 				lines = append(lines, string(line))
 			}
+		}
+		// Input shortly before the cutoff hour does not make an evening late:
+		// counted, it would lengthen a run that ends the day after.
+		for _, ago := range days {
+			day := time.Now().AddDate(0, 0, -ago-1)
+			before := time.Date(day.Year(), day.Month(), day.Day(), 21, 50, 0, 0, time.Local)
+			line, _ := json.Marshal(m{"type": "user", "timestamp": before.UTC().Format(time.RFC3339Nano), "message": m{"role": "user", "content": "nearly done"}})
+			lines = append(lines, string(line))
 		}
 		// Tool results and injected lines late at night are not the user typing.
 		day := time.Now().AddDate(0, 0, -6)
@@ -914,11 +922,11 @@ func lateEvenings(days ...int) func(e *env) {
 
 func TestThreeLateEveningsInARowRaiseAFlagOnce(t *testing.T) {
 	e := start(t, lateEvenings(1, 2, 3))
-	// The sessions this test starts are dated now; run after 21:00, today
+	// The sessions this test starts are dated now; run after 22:00, today
 	// extends the run by one.
-	want := "3 evenings in a row past 21:00"
-	if time.Now().Hour() >= 21 {
-		want = "4 evenings in a row past 21:00"
+	want := "3 evenings in a row past 22:00"
+	if time.Now().Hour() >= 22 {
+		want = "4 evenings in a row past 22:00"
 	}
 	flag := find(rows(e.board(), "flags"), "id", "evenings")
 	if flag == nil || !strings.Contains(flag["text"].(string), want) {

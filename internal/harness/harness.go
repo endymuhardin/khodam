@@ -21,7 +21,7 @@ const (
 	// LoadLimit is the weighted load at which the load flag is raised.
 	LoadLimit = 8
 	// CutoffHour is the hour after which an evening counts as late.
-	CutoffHour = 21
+	CutoffHour = 22
 	// LateRun is the number of consecutive late evenings that raises a flag.
 	LateRun = 3
 )
