@@ -254,7 +254,7 @@ function listRow(key, name, opts) {
   r.title = name + (opts.draft ? " (draft: confirm weight and value)" : "");
   r.dataset.key = key;
   r.appendChild(el("span", "name", (opts.prefix || "") + name));
-  const meta = el("span", "meta" + (opts.bars ? " bars" : ""), opts.meta || "");
+  const meta = el("span", "meta" + (opts.bars ? " bars" : "") + (opts.metaDue ? " due" : ""), opts.meta || "");
   if (opts.metaTitle) meta.title = opts.metaTitle;
   r.appendChild(meta);
   r.onclick = () => {
@@ -263,6 +263,10 @@ function listRow(key, name, opts) {
   };
   return r;
 }
+
+// A parked item due within this many days stays visible while "Parked" is
+// folded. The overview's deadlines list uses the same window.
+const NEAR_DUE_DAYS = 14;
 
 function itemRow(row, child) {
   // A system carries the mark when a worker of one of its members runs.
@@ -275,6 +279,13 @@ function itemRow(row, child) {
     opts.meta = "▮".repeat(row.load);
     opts.bars = true;
     opts.metaTitle = row.kind === "system" ? "load " + row.load : row.weight + " (load " + row.load + ")";
+  }
+  if (!child && row.state === "parked" && row.due) {
+    // A parked item with a date says how near it is.
+    opts.meta = row.dueDays < 0 ? Math.abs(row.dueDays) + " d late" : "due " + row.dueDays + " d";
+    opts.metaTitle = "due " + row.due.date + " (" + row.due.hardness + ")";
+    opts.metaDue = row.due.hardness === "hard" && row.dueDays <= NEAR_DUE_DAYS;
+    opts.bars = false;
   }
   if (child && row.state !== "active" && row.state !== "waiting") {
     // A member that is not being worked on says so; its system may be active.
@@ -301,6 +312,11 @@ function renderList() {
   const top = board.items.filter((r) => !r.system);
   for (const title of ["NEEDS YOU", "ACTIVE", "WAITING", "PARKED"]) {
     const rows = top.filter((r) => section(r) === title);
+    // Parked items are ordered by due date, the nearest first, then those without one.
+    if (title === "PARKED") {
+      const due = (r) => (r.due ? r.due.date : "9999-99-99");
+      rows.sort((a, b) => (due(a) < due(b) ? -1 : due(a) > due(b) ? 1 : 0));
+    }
     // The count is of items; a system is a grouping, not an item of work.
     const count = board.items.filter((r) => r.kind !== "system" && section(r) === title).length;
     if (rows.length === 0 && title === "NEEDS YOU") continue;
@@ -308,7 +324,13 @@ function renderList() {
     h.title = "Items in this state. A system is listed where its most active member is, or under Needs you when a member needs input.";
     h.onclick = () => { collapsed[title] = !collapsed[title]; renderList(); };
     list.appendChild(h);
-    if (collapsed[title]) continue;
+    if (collapsed[title]) {
+      // Folded, "Parked" still shows what is due soon.
+      if (title === "PARKED") {
+        for (const row of rows.filter((r) => r.due && r.dueDays <= NEAR_DUE_DAYS)) list.appendChild(itemRow(row, false));
+      }
+      continue;
+    }
     for (const row of rows) {
       list.appendChild(itemRow(row, false));
       if (row.kind === "system" && !closedSystems[row.id]) {
@@ -763,6 +785,17 @@ function renderRecord() {
   } else if (!row.derivedState) {
     head.appendChild(button("Activate", () => act("Activate", () => postWithReason("/api/items/" + row.id + "/activate", {}))));
   }
+  if (!row.derivedState && row.state !== "waiting") {
+    head.appendChild(button("Waiting", async () => {
+      const on = await askReason("Who or what is " + sel.name + " waiting on?" +
+        (row.worker && row.worker.running ? " Its worker is stopped; the conversation is kept." : ""));
+      if (on !== null) act("Waiting", () => post("/api/items/" + row.id + "/wait", { on }));
+    }));
+  }
+  head.appendChild(button("Close", async () => {
+    const outcome = await askReason("Close " + sel.name + "? It leaves the board and is not reopened from here. What was the outcome?");
+    if (outcome !== null) act("Close", () => post("/api/items/" + row.id + "/close", { outcome }));
+  }));
   if (row.draft) rec.appendChild(el("div", "draftNote", "Draft: weight, value and state were guessed. Edit corrects and confirms them."));
   if (editing) return renderEditForm(rec, row);
   const dl = el("dl");

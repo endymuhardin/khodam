@@ -46,6 +46,7 @@
   .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .row .meta { color: var(--dim); }
   .row .meta.bars { color: var(--fg); }
+  .row .meta.due { color: var(--due); }
   .row:hover, .row.selected { background: var(--sel); }
   .row.child { padding-left: 26px; }
   .row.run .name::before { content: "● "; color: var(--ok); }
@@ -72,8 +73,8 @@
   #record { overflow-y: auto; padding: 8px 12px 14px; }
   #record h1 { font-size: 13px; margin: 0 0 6px; }
   #record h2 { margin: 14px 0 3px; }
-  #record .itemHead { display: flex; gap: 6px; align-items: baseline; border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 7px; }
-  #record .itemHead h1 { flex: 1; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #record .itemHead { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 7px; }
+  #record .itemHead h1 { flex: 1 1 100%; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #record dl { display: grid; grid-template-columns: 84px 1fr; gap: 1px 8px; margin: 0; }
   #record dt { color: var(--dim); } #record dd { margin: 0; overflow-wrap: anywhere; }
   #record p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

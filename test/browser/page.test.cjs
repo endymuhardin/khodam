@@ -337,6 +337,67 @@ test("an item without a worker shows its state, due date and newest notes", asyn
   await expectText(note, "Waiting on the embassy since ");
 });
 
+test("Waiting and Close are done from the item record", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "quote", "light"));
+  await row(page, "alpha:quote").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:quote");
+  const head = (name) => page.locator("#record .itemHead button", { hasText: new RegExp("^" + name + "$") });
+
+  await head("Waiting").click();
+  await expectText(page.locator("#reasonQuestion"), "Who or what is alpha:quote waiting on? Its worker is stopped");
+  await page.click("#reasonCancel");
+  assert.deepEqual(await group(page, "ACTIVE"), ["alpha:quote"], "cancelling leaves the item active");
+  await head("Waiting").click();
+  await page.fill("#reasonText", "the client's procurement");
+  await page.click("#reasonOk");
+  await page.waitForFunction(() => [...document.querySelectorAll("#list h2")].some((h) => h.textContent === "WAITING (1)"), null, { timeout: 8000 });
+  assert.deepEqual(await group(page, "WAITING"), ["alpha:quote"]);
+  assert.equal(await row(page, "alpha:quote").locator(".meta").innerText(), "0 d");
+  await expectText(page.locator("#record"), "waiting, on the client's procurement");
+  await expectText(page.locator("#note"), "Waiting on the client's procurement since");
+  await expectText(page.locator("#load"), "Load 0/8");
+  assert.equal((await api("/api/board")).items[0].worker.running, false, "its worker is stopped");
+  assert.equal(await head("Waiting").count(), 0, "a waiting item offers no Waiting button");
+  assert.equal(await head("Activate").count(), 1);
+
+  await head("Close").click();
+  await expectText(page.locator("#reasonQuestion"), "Close alpha:quote? It leaves the board");
+  await page.click("#reasonCancel");
+  assert.equal((await api("/api/board")).items.length, 1, "cancelling closes nothing");
+  await head("Close").click();
+  await page.fill("#reasonText", "won, order signed");
+  await page.click("#reasonOk");
+  await row(page, "alpha:quote").waitFor({ state: "detached", timeout: 8000 });
+  assert.equal((await api("/api/board")).items.length, 0);
+  assert.match(await row(page, "Coordinator").getAttribute("class"), /selected/);
+  await expectText(page.locator("#record"), "close alpha-quote");
+});
+
+test("parked items are ordered by due date and one due soon shows while Parked is folded", async (t) => {
+  const { page, api } = await start(t);
+  const inDays = (n) => {
+    const d = new Date(Date.now() + n * 86400000);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  };
+  const parked = (title, extra) => api("/api/items", item("", "", "light", { title, state: "parked", instruction: "", ...extra }));
+  await parked("Archive the photos");
+  await parked("Book the venue", { dueDate: inDays(40), dueHardness: "soft" });
+  await parked("File the report", { dueDate: inDays(5), dueHardness: "hard" });
+  await parked("Renew the permit", { dueDate: inDays(9), dueHardness: "soft" });
+  await page.reload();
+  await expectText(page.locator("#list h2"), "PARKED (4)");
+  // Folded, as it starts: only what is due within 14 days.
+  assert.deepEqual(await group(page, "PARKED"), ["File the report", "Renew the permit"]);
+  assert.equal(await row(page, "File the report").locator(".meta").innerText(), "due 5 d");
+  assert.match(await row(page, "File the report").locator(".meta").getAttribute("class"), /\bdue\b/, "a hard date due soon is marked");
+  assert.doesNotMatch(await row(page, "Renew the permit").locator(".meta").getAttribute("class"), /\bdue\b/);
+  await page.locator("#list h2", { hasText: "PARKED" }).click();
+  assert.deepEqual(await group(page, "PARKED"), ["File the report", "Renew the permit", "Book the venue", "Archive the photos"]);
+  assert.equal(await row(page, "Book the venue").locator(".meta").innerText(), "due 40 d");
+  assert.equal(await row(page, "Archive the photos").locator(".meta").innerText(), "");
+});
+
 test("reaching the load limit asks for a reason and raises a banner that is dismissed once", async (t) => {
   const e = await start(t);
   const { page, api } = e;
