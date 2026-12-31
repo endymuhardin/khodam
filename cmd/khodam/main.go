@@ -22,7 +22,8 @@ const usage = `usage:
   khodam -url URL item close ID -outcome TEXT
   khodam -url URL item note ID -text TEXT
   khodam -url URL item start ID -instruction TEXT
-  khodam -url URL item send ID -instruction TEXT    (types it into the item's running worker)
+  khodam -url URL item send ID -instruction TEXT    (hands it to the item's running worker as its next turn)
+  khodam -url URL item sent ID -text TEXT           (logs an instruction already delivered by a session message)
   khodam -url URL session stop ID
   khodam -url URL undo HASH
 `

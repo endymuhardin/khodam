@@ -187,6 +187,8 @@ func (s Server) itemAction(w http.ResponseWriter, r *http.Request) {
 		it, err = s.Harness.StartWorker(r.Context(), id, req.Instruction)
 	case "send":
 		it, err = s.Harness.Send(r.Context(), id, req.Instruction)
+	case "sent":
+		it, err = s.Harness.Sent(r.Context(), id, req.Text)
 	default:
 		http.Error(w, "unknown action "+action, http.StatusNotFound)
 		return
@@ -403,8 +405,6 @@ func (s Server) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("attached", "id", id, "pid", cmd.Process.Pid)
-	defer s.Harness.Viewing(id)()
-
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 

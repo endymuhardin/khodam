@@ -58,7 +58,6 @@ type Harness struct {
 	late     map[string]bool
 	lateAt   time.Time
 	lateErr  error
-	viewing  map[string]int
 }
 
 const coordinatorTask = "coordinator"
@@ -571,22 +570,6 @@ func (h *Harness) StartWorker(ctx context.Context, id, instruction string) (stor
 	return it, err
 }
 
-// Viewing records that a session is open in a terminal in the page, until
-// the returned function is called.
-func (h *Harness) Viewing(shortID string) func() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.viewing == nil {
-		h.viewing = map[string]int{}
-	}
-	h.viewing[shortID]++
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		h.viewing[shortID]--
-	}
-}
-
 // Send relays an instruction to the running worker of an item.
 func (h *Harness) Send(ctx context.Context, id, instruction string) (store.Item, error) {
 	it, err := h.Store.Item(id)
@@ -605,17 +588,38 @@ func (h *Harness) Send(ctx context.Context, id, instruction string) (store.Item,
 	if !ok {
 		return it, errors.New("this item has no worker; start one")
 	}
-	h.mu.Lock()
-	open := h.viewing[s.ID] > 0
-	h.mu.Unlock()
-	if open {
-		return it, errors.New("the worker is open in the page; relayed text would mix with what is being typed there")
-	}
 	if err := h.Runner.Send(ctx, s.ID, instruction); err != nil {
 		return it, err
 	}
 	h.forgetSessions()
 	if err := h.record(it, "instruction-sent", strings.TrimSpace(instruction), ""); err != nil {
+		return it, err
+	}
+	_, err = h.Store.Commit("instruction sent to " + it.ID)
+	return it, err
+}
+
+// Sent records an instruction that reached an item's worker by another
+// route, a message from the coordinator's own session, so that the item's
+// log holds it like one relayed by Send.
+func (h *Harness) Sent(ctx context.Context, id, text string) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return it, errors.New("the text that was sent is required")
+	}
+	h.forgetSessions()
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return it, err
+	}
+	if s, ok := sessionFor(it, sessions); !ok || s.Ended() {
+		return it, errors.New("this item has no running worker, so nothing can have been sent to it")
+	}
+	if err := h.record(it, "instruction-sent", text, ""); err != nil {
 		return it, err
 	}
 	_, err = h.Store.Commit("instruction sent to " + it.ID)

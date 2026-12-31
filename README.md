@@ -81,12 +81,15 @@ khodam -url http://127.0.0.1:7070 item send <id> -instruction "..."
 `-confirmed` removes the draft mark. The id does not change. Each edit is
 logged on the item and committed.
 
-`item send` relays an instruction to the item's running worker. Claude Code
-has no command for that, so the server opens the session in a
-pseudo-terminal, pastes the text prefixed with "From the coordinator: ",
-presses Enter and leaves once the session's transcript shows it. It is
-refused when the worker has ended, is waiting on the user, or is open in the
-page. Relayed text does not count as the user's own input for the idle fade
+`item send` relays an instruction to the item's running worker. The server
+runs `claude --resume <session> "<text>"` in a pseudo-terminal, which hands
+the text, prefixed with "From the coordinator: ", to the running session as
+its next turn, and leaves once the session's transcript shows it. A busy
+worker queues it. It is refused when the worker has ended or is waiting on
+the user; Claude Code itself sends nothing to a session that waits on an
+answer. `item sent` only logs an instruction that was delivered another way,
+by a message from the coordinator's session, which the server cannot send
+itself. Relayed text does not count as the user's own input for the idle fade
 or the late-evening count.
 
 Run `khodam` without arguments for the full list.

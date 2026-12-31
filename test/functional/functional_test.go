@@ -888,13 +888,42 @@ func TestCoordinatorRelaysAnInstructionToARunningWorker(t *testing.T) {
 	refused("an empty instruction", "alpha-stale", "  ", "an instruction is required")
 	refused("control characters", "alpha-stale", "carry on\x1b[201~/exit", "control characters")
 
+	// A worker that is open in the page takes an instruction too: it arrives
+	// as a queued turn, not as keystrokes in the open terminal.
 	id := row["worker"].(m)["id"].(string)
 	conn, ctx := e.attach(id)
 	readUntil(t, ctx, conn, "FAKE SESSION alpha:stale")
-	refused("a worker open in the page", "alpha-stale", "carry on", "open in the page")
+	if out, err := e.cli("item", "send", "alpha-stale", "-instruction", "also update the changelog"); err != nil {
+		t.Fatalf("send to a worker open in the page: %v\n%s", err, out)
+	}
+	if !strings.Contains(e.transcripts(), "From the coordinator: also update the changelog") {
+		t.Fatalf("the worker open in the page did not receive the instruction:\n%s", e.transcripts())
+	}
 	conn.Close(websocket.StatusNormalClosure, "")
+
+	// An instruction delivered by a session message is logged with item sent.
+	if out, err := e.cli("item", "sent", "alpha-stale", "-text", "told by message: wait for the review"); err != nil {
+		t.Fatalf("sent: %v\n%s", err, out)
+	}
+	_, out = e.do("GET", "/api/items/alpha-stale", "", nil)
+	if n := strings.Count(string(out), `"type":"instruction-sent"`); n != 3 || !strings.Contains(string(out), "told by message: wait for the review") {
+		t.Fatalf("the item's log holds %d sent instructions, want 3: %s", n, out)
+	}
+	if strings.Contains(e.transcripts(), "told by message") {
+		t.Fatal("item sent delivered text; it only logs")
+	}
+	if out, err := e.cli("item", "sent", "alpha-stale", "-text", " "); err == nil || !strings.Contains(out, "is required") {
+		t.Fatalf("sent without text: %v %s", err, out)
+	}
+	if out, err := e.cli("item", "sent", "alpha-idle", "-text", "x"); err == nil || !strings.Contains(out, "no running worker") {
+		t.Fatalf("sent for an item without a worker: %v %s", err, out)
+	}
+
 	e.claude(e.workspace, "stop", id)
 	refused("an ended worker", "alpha-stale", "carry on", "has ended")
+	if out, err := e.cli("item", "sent", "alpha-stale", "-text", "x"); err == nil || !strings.Contains(out, "no running worker") {
+		t.Fatalf("sent for an ended worker: %v %s", err, out)
+	}
 	if strings.Contains(e.transcripts(), "carry on") {
 		t.Fatalf("a refused instruction reached a worker:\n%s", e.transcripts())
 	}

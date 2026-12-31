@@ -1,6 +1,7 @@
 // Command fakeclaude stands in for the claude executable in tests. It keeps
 // its sessions in a JSON file and behaves like the parts of the real runner
-// that the harness uses: listing, starting, stopping, removing and attaching.
+// that the harness uses: listing, starting, stopping, removing, attaching and
+// sending a prompt to a running session.
 //
 // The first instruction steers a started session:
 //
@@ -180,6 +181,35 @@ func main() {
 
 	case args[0] == "attach" && len(args) == 2:
 		attach(args[1])
+
+	case args[0] == "--resume" && len(args) == 3:
+		// A prompt given with --resume goes to the running session as its
+		// next turn; then the client opens the session.
+		var target *session
+		sessions := load()
+		for i := range sessions {
+			if sessions[i].SessionID == args[1] {
+				target = &sessions[i]
+			}
+		}
+		if target == nil || target.Status == "" {
+			fail("fakeclaude: --resume with a prompt is supported for a running session only")
+		}
+		if target.State == "blocked" {
+			fail("That session is running in the background (%s). Your prompt was not sent to it: it is waiting on your answer to a question.", target.ID)
+		}
+		fmt.Printf("Sending your prompt to the background session (%s)…\r\n", target.ID)
+		line, _ := json.Marshal(map[string]any{"type": "queue-operation", "operation": "enqueue",
+			"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "sessionId": target.SessionID, "content": args[2]})
+		f, err := os.OpenFile(transcript(target.SessionID), os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			fail("transcript: %v", err)
+		}
+		f.Write(append(line, '\n'))
+		f.Close()
+		// Drawn with cursor movements in place of spaces, as the real client does.
+		fmt.Printf("Sent\x1b[1Cyour\x1b[1Cprompt to the background session (%s); opening it…\r\n", target.ID)
+		attach(target.ID)
 
 	default:
 		fail("fakeclaude: unsupported command %v", args)

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -15,22 +17,37 @@ import (
 	"github.com/creack/pty"
 )
 
-// RelayPrefix starts every instruction that Send types into a session, so
-// the session and its transcript show that the text was relayed and not
-// typed there by the user.
+// RelayPrefix starts every instruction that Send hands to a session, so the
+// session and its transcript show that the text was relayed and not typed
+// there by the user.
 const RelayPrefix = "From the coordinator: "
 
 const (
-	sendReadyQuiet   = 700 * time.Millisecond
-	sendReadyLimit   = 20 * time.Second
+	sendAcceptLimit  = 20 * time.Second
 	sendConfirmLimit = 20 * time.Second
 )
 
-// Send types an instruction into a running background session, the way the
-// user would in its terminal, and returns once the session's transcript
-// shows it. The runner has no command for this, so Send opens the session in
-// a pseudo-terminal, pastes the text, presses Enter and leaves again; the
-// session keeps running. A session that is busy queues the instruction.
+// What the runner prints once it has handed a prompt to a background
+// session, and when it has declined to, with escape sequences and spaces
+// removed: the runner draws its lines with cursor movements.
+const (
+	sentMark    = "Sentyourprompttothebackgroundsession"
+	notSentMark = "notsent"
+)
+
+var escapes = regexp.MustCompile(`\x1b\[[0-9;?<>=]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b.`)
+
+func plain(screen []byte) string {
+	return strings.Join(strings.Fields(string(escapes.ReplaceAll(screen, nil))), "")
+}
+
+// Send hands an instruction to a running background session as its next
+// turn and returns once the session's transcript shows it. It runs
+// `claude --resume SESSION PROMPT`, which sends the prompt to the running
+// session before opening it; Send leaves as soon as the prompt is sent. The
+// runner only does this from a terminal, so the command gets a
+// pseudo-terminal. A busy session queues the instruction; a session that
+// waits on the user's answer is refused by the runner.
 func (c Claude) Send(ctx context.Context, id, text string) error {
 	if !idPattern.MatchString(id) {
 		return fmt.Errorf("invalid session id %q", id)
@@ -62,20 +79,20 @@ func (c Claude) Send(ctx context.Context, id, text string) error {
 	case target.Ended():
 		return fmt.Errorf("session %s has ended; start its worker again", id)
 	case target.State == "blocked":
-		return fmt.Errorf("session %s is waiting on the user (%s); typed text would answer that question", id, target.WaitingFor)
+		return fmt.Errorf("session %s is waiting on the user (%s); the runner sends it nothing until that is answered", id, target.WaitingFor)
 	}
 	sent := time.Now()
 
-	cmd, err := c.AttachCommand(ctx, id)
-	if err != nil {
-		return err
-	}
+	cmd := exec.Command(c.Bin, "--resume", target.SessionID, text)
+	// The session's own folder is already trusted.
+	cmd.Dir = target.Cwd
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	tty, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 200, Rows: 50})
 	if err != nil {
-		return fmt.Errorf("open session %s: %w", id, err)
+		return fmt.Errorf("send to session %s: %w", id, err)
 	}
-	// Closing the terminal ends the attach client only.
+	// After sending, the command opens the session; closing its terminal
+	// ends that client only.
 	defer func() {
 		tty.Close()
 		done := make(chan struct{})
@@ -94,52 +111,39 @@ func (c Claude) Send(ctx context.Context, id, text string) error {
 		}
 	}()
 
-	output := make(chan int, 64)
+	output := make(chan []byte, 64)
 	go func() {
 		defer close(output)
-		buf := make([]byte, 32*1024)
 		for {
+			buf := make([]byte, 32*1024)
 			n, err := tty.Read(buf)
 			if n > 0 {
-				output <- n
+				output <- buf[:n]
 			}
 			if err != nil {
 				return
 			}
 		}
 	}()
-
-	// The terminal is ready for input once it has drawn itself and gone quiet.
-	drawn := false
-	limit := time.After(sendReadyLimit)
-ready:
+	var screen []byte
+	limit := time.After(sendAcceptLimit)
+accepted:
 	for {
-		quiet := time.After(sendReadyQuiet)
 		select {
-		case _, open := <-output:
-			if !open {
-				return fmt.Errorf("session %s closed its terminal before the instruction was typed", id)
-			}
-			drawn = true
-		case <-quiet:
-			if drawn {
-				break ready
+		case chunk, open := <-output:
+			screen = append(screen, chunk...)
+			said := plain(screen)
+			switch {
+			case strings.Contains(said, sentMark):
+				break accepted
+			case strings.Contains(said, notSentMark), !open:
+				return fmt.Errorf("session %s did not take the instruction: %s", id, strings.Join(strings.Fields(string(escapes.ReplaceAll(screen, []byte(" ")))), " "))
 			}
 		case <-limit:
-			return fmt.Errorf("session %s did not show its terminal within %s", id, sendReadyLimit)
+			return fmt.Errorf("session %s did not confirm the instruction within %s", id, sendAcceptLimit)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-	}
-
-	// A bracketed paste keeps line breaks inside the instruction from
-	// submitting it early.
-	if _, err := tty.Write([]byte("\x1b[200~" + text + "\x1b[201~")); err != nil {
-		return fmt.Errorf("type into session %s: %w", id, err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	if _, err := tty.Write([]byte("\r")); err != nil {
-		return fmt.Errorf("submit to session %s: %w", id, err)
 	}
 
 	deadline := time.Now().Add(sendConfirmLimit)
@@ -152,7 +156,7 @@ ready:
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the instruction was typed into session %s but its transcript does not show it after %s; open the worker and check", id, sendConfirmLimit)
+			return fmt.Errorf("session %s reported the instruction as sent but its transcript does not show it after %s; open the worker and check", id, sendConfirmLimit)
 		}
 		select {
 		case <-ctx.Done():
