@@ -337,6 +337,37 @@ test("an item without a worker shows its state, due date and newest notes", asyn
   await expectText(note, "Waiting on the embassy since ");
 });
 
+test("the right pane folds to a strip, gives its room to the terminal, and stays folded after a reload", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "quote", "light"));
+  await row(page, "alpha:quote").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:quote");
+  const width = async (sel) => (await page.locator(sel).boundingBox()).width;
+  const cols = () => page.evaluate(() => term.cols);
+  const openTerm = await width("#term"), openCols = await cols();
+  assert.equal(await page.locator("#recordToggle").innerText(), "»");
+
+  await page.click("#recordToggle");
+  assert.equal(await page.locator("#record").isVisible(), false);
+  assert.equal(await page.locator("#newButton").isVisible(), false);
+  assert.equal(await width("#side"), 34);
+  assert.equal(await width("#term"), openTerm + 330 - 34);
+  await page.waitForFunction((n) => term.cols > n, openCols, { timeout: 5000 });
+  assert.equal(await page.locator("#recordToggle").innerText(), "«");
+
+  await page.reload();
+  await page.locator("#list h2").first().waitFor();
+  assert.equal(await page.locator("#record").isVisible(), false, "still folded after a reload");
+  await row(page, "alpha:quote").click();
+  await expectText(terminal(page), "FAKE SESSION alpha:quote");
+
+  await page.click("#recordToggle");
+  await expectText(page.locator("#record"), "alpha:quote");
+  assert.equal(await page.locator("#newButton").isVisible(), true);
+  assert.equal(await width("#term"), openTerm);
+  await page.waitForFunction((n) => term.cols === n, openCols, { timeout: 5000 });
+});
+
 test("Waiting and Close are done from the item record", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "quote", "light"));

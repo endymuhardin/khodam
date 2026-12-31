@@ -120,6 +120,23 @@ window.addEventListener("paste", (e) => {
   }
 }, true);
 
+// ------------------------------------------------------------- right pane
+
+// The right pane folds to a strip that holds only this button; the terminal
+// takes the room. The choice is kept in the browser.
+const RECORD_KEY = "khodam.recordClosed";
+function setRecordClosed(closed) {
+  document.body.classList.toggle("recordClosed", closed);
+  $("recordToggle").textContent = closed ? "«" : "»";
+  $("recordToggle").title = closed ? "Show the right pane" : "Hide the right pane";
+}
+setRecordClosed(localStorage.getItem(RECORD_KEY) === "yes");
+$("recordToggle").onclick = () => {
+  const closed = !document.body.classList.contains("recordClosed");
+  localStorage.setItem(RECORD_KEY, closed ? "yes" : "no");
+  setRecordClosed(closed);
+};
+
 // ------------------------------------------------------------- list width
 
 const WIDTH_KEY = "khodam.sideWidth";
