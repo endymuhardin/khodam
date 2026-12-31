@@ -24,7 +24,7 @@ sessions across repositories.
 make build
 ./khodam serve -listen 127.0.0.1:7070 -workspace ~/workspace \
   -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
-  -uploads-keep 24h -usage /path/to/existing/dir/usage.json \
+  -uploads-keep 24h -usage /path/to/existing/dir/usage.json -usage-probe 10m \
   -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
 ```
 
@@ -52,6 +52,15 @@ Every setting is required; there are no defaults.
   `khodam statusline -out <file>` as that command, passed with
   `--settings`; it writes the figures to the file and the page shows them
   at the top right. Sessions started before this setting do not report.
+- `-usage-probe`: a duration, or `off`. At this interval the server gives
+  one small session, `<coordinator repo>:usage-probe` on the model
+  `haiku`, a one-word turn, so that the figures stay current when no other
+  session started here is at work, and reflect usage made elsewhere. Each
+  turn is a real request against the plan, so a turn is skipped when some
+  session has reported within the interval. The session is not shown on
+  the board; one that has ended is removed and replaced.
+  `khodam -url URL usage refresh` gives it a turn on demand, also when the
+  setting is `off`, and prints the figures.
 - `-coordinator-repo`: repository, relative to the workspace, in which the
   coordinator session `<repo>:coordinator` runs.
 - `-coordinator-instructions`: file the coordinator is told to read when it

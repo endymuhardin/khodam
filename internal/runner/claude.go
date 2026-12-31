@@ -169,7 +169,20 @@ func (c Claude) RepoOf(cwd string) string {
 // Start begins a background session in a repository. The worker is named
 // "<repository folder>:<task>". It returns the new session.
 func (c Claude) Start(ctx context.Context, repo, task, instruction string) (Session, error) {
-	id, err := c.start(ctx, repo, task, instruction)
+	return c.startWith(ctx, repo, task, instruction)
+}
+
+// ProbeModel is the model of a session that exists only to take a
+// one-word turn now and then.
+const ProbeModel = "haiku"
+
+// StartProbe starts a session like Start does, on the small model.
+func (c Claude) StartProbe(ctx context.Context, repo, task, instruction string) (Session, error) {
+	return c.startWith(ctx, repo, task, instruction, "--model", ProbeModel)
+}
+
+func (c Claude) startWith(ctx context.Context, repo, task, instruction string, options ...string) (Session, error) {
+	id, err := c.start(ctx, repo, task, instruction, options...)
 	if err != nil {
 		return Session{}, err
 	}
@@ -185,7 +198,7 @@ func (c Claude) Start(ctx context.Context, repo, task, instruction string) (Sess
 	return Session{}, fmt.Errorf("session %s was started but is not listed", id)
 }
 
-func (c Claude) start(ctx context.Context, repo, task, instruction string) (string, error) {
+func (c Claude) start(ctx context.Context, repo, task, instruction string, options ...string) (string, error) {
 	if !taskPattern.MatchString(task) {
 		return "", fmt.Errorf("invalid task %q: lowercase letters, digits and hyphens only", task)
 	}
@@ -217,7 +230,8 @@ func (c Claude) start(ctx context.Context, repo, task, instruction string) (stri
 	if err != nil {
 		return "", err
 	}
-	out, err := c.run(ctx, dir, "--bg", "--name", name, "--settings", settings, instruction)
+	args := append([]string{"--bg", "--name", name, "--settings", settings}, options...)
+	out, err := c.run(ctx, dir, append(args, instruction)...)
 	if err != nil {
 		return "", err
 	}

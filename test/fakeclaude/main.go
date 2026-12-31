@@ -9,8 +9,9 @@
 //	contains "WORK"   the session is working
 //	contains "OLD3D"  the user's last input is dated three days ago
 //
-// A status line command given with --settings is run once, the way the real
-// runner runs it, with plan usage of 23.5 and 41.2 percent on its input.
+// A status line command given with --settings is run when the session starts
+// and after each prompt sent with --resume, the way the real runner runs it
+// after a reply, with plan usage of 23.5 and 41.2 percent on its input.
 //
 // Typed into an attached session:
 //
@@ -29,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -43,6 +45,23 @@ type session struct {
 	WaitingFor string `json:"waitingFor,omitempty"`
 	StartedAt  int64  `json:"startedAt"`
 	Pid        int    `json:"pid"`
+	// StatusLine is the session's status line command, if it has one.
+	StatusLine string `json:"statusLine,omitempty"`
+}
+
+// locked runs a change of the state file while holding a lock, since the
+// server runs several commands at once.
+func locked(change func()) {
+	f, err := os.OpenFile(statePath()+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		fail("lock state: %v", err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		fail("lock state: %v", err)
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	change()
 }
 
 func statePath() string {
@@ -109,15 +128,17 @@ func appendTranscript(sessionID, typ, text string, at time.Time) {
 }
 
 func update(id string, change func(*session)) {
-	sessions := load()
-	for i := range sessions {
-		if sessions[i].ID == id {
-			change(&sessions[i])
-			save(sessions)
-			return
+	locked(func() {
+		sessions := load()
+		for i := range sessions {
+			if sessions[i].ID == id {
+				change(&sessions[i])
+				save(sessions)
+				return
+			}
 		}
-	}
-	fail("no session %s", id)
+		fail("no session %s", id)
+	})
 }
 
 func main() {
@@ -131,12 +152,15 @@ func main() {
 		fmt.Println(string(data))
 
 	case args[0] == "--bg":
-		if len(args) == 6 && args[3] == "--settings" {
-			runStatusLine(args[4])
-			args = append(args[:3], args[5])
+		statusLine := ""
+		for len(args) >= 6 && (args[3] == "--settings" || args[3] == "--model") {
+			if args[3] == "--settings" {
+				statusLine = statusLineCommand(args[4])
+			}
+			args = append(args[:3:3], args[5:]...)
 		}
 		if len(args) != 4 || args[1] != "--name" {
-			fail("usage: --bg --name NAME [--settings JSON] INSTRUCTION")
+			fail("usage: --bg --name NAME [--settings JSON] [--model MODEL] INSTRUCTION")
 		}
 		cwd, _ := os.Getwd()
 		if _, err := os.Stat(filepath.Join(cwd, ".untrusted")); err == nil {
@@ -144,7 +168,8 @@ func main() {
 		}
 		id := hexString(4)
 		s := session{ID: id, SessionID: id + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(6),
-			Name: args[2], Cwd: cwd, Kind: "background", Status: "idle", State: "done", StartedAt: time.Now().UnixMilli(), Pid: os.Getpid()}
+			Name: args[2], Cwd: cwd, Kind: "background", Status: "idle", State: "done", StartedAt: time.Now().UnixMilli(), Pid: os.Getpid(),
+			StatusLine: statusLine}
 		instruction := args[3]
 		if strings.Contains(instruction, "ASK") {
 			s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed"
@@ -158,7 +183,8 @@ func main() {
 		}
 		appendTranscript(s.SessionID, "user", instruction, at)
 		appendTranscript(s.SessionID, "assistant", "Reply to: "+instruction, at.Add(time.Second))
-		save(append(load(), s))
+		locked(func() { save(append(load(), s)) })
+		runStatusLine(statusLine)
 		fmt.Printf("backgrounded · %s · %s\n", id, s.Name)
 
 	case args[0] == "stop" && len(args) == 2:
@@ -171,20 +197,22 @@ func main() {
 		fmt.Println("stopped", args[1])
 
 	case args[0] == "rm" && len(args) == 2:
-		sessions := load()
-		kept := sessions[:0]
-		found := false
-		for _, s := range sessions {
-			if s.ID == args[1] {
-				found = true
-				continue
+		locked(func() {
+			sessions := load()
+			kept := sessions[:0]
+			found := false
+			for _, s := range sessions {
+				if s.ID == args[1] {
+					found = true
+					continue
+				}
+				kept = append(kept, s)
 			}
-			kept = append(kept, s)
-		}
-		if !found {
-			fail("no session %s", args[1])
-		}
-		save(kept)
+			if !found {
+				fail("no session %s", args[1])
+			}
+			save(kept)
+		})
 		fmt.Println("removed", args[1])
 
 	case args[0] == "attach" && len(args) == 2:
@@ -215,6 +243,7 @@ func main() {
 		}
 		f.Write(append(line, '\n'))
 		f.Close()
+		runStatusLine(target.StatusLine)
 		// Drawn with cursor movements in place of spaces, as the real client does.
 		fmt.Printf("Sent\x1b[1Cyour\x1b[1Cprompt to the background session (%s); opening it…\r\n", target.ID)
 		attach(target.ID)
@@ -224,7 +253,7 @@ func main() {
 	}
 }
 
-func runStatusLine(settings string) {
+func statusLineCommand(settings string) string {
 	var s struct {
 		StatusLine struct {
 			Type    string `json:"type"`
@@ -234,8 +263,15 @@ func runStatusLine(settings string) {
 	if err := json.Unmarshal([]byte(settings), &s); err != nil || s.StatusLine.Type != "command" || s.StatusLine.Command == "" {
 		fail("fakeclaude: --settings without a status line command: %s", settings)
 	}
+	return s.StatusLine.Command
+}
+
+func runStatusLine(command string) {
+	if command == "" {
+		return
+	}
 	now := time.Now().Unix()
-	cmd := exec.Command("sh", "-c", s.StatusLine.Command)
+	cmd := exec.Command("sh", "-c", command)
 	cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"session_id":"x","rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":%d},"seven_day":{"used_percentage":41.2,"resets_at":%d}}}`,
 		now+3600, now+3*86400))
 	if out, err := cmd.CombinedOutput(); err != nil {

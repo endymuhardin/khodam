@@ -100,6 +100,15 @@ func client(args []string) error {
 		}
 		_, err := a.call("POST", "/api/filed/"+url.PathEscape(rest[1])+"/undo", nil)
 		return err
+	case "usage":
+		if len(rest) != 2 || rest[1] != "refresh" {
+			return errors.New("usage: usage refresh")
+		}
+		out, err := a.call("POST", "/api/usage/refresh", nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
 	case "session":
 		if len(rest) != 3 || rest[1] != "stop" {
 			return errors.New("usage: session stop ID")

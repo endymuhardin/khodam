@@ -42,6 +42,7 @@ func serve(args []string) error {
 	uploads := fs.String("uploads", "", "existing directory, outside any repository, for images dropped into the page (required)")
 	uploadsKeep := fs.String("uploads-keep", "", "how long a stored image is kept before it is removed, e.g. 24h (required)")
 	usageFile := fs.String("usage", "", "file, in an existing directory outside any repository, in which sessions report the Claude plan's usage (required)")
+	usageProbe := fs.String("usage-probe", "", "how often a small session takes a one-word turn to refresh the plan usage, e.g. 10m, or off (required)")
 	coordinatorRepo := fs.String("coordinator-repo", "", "repository the coordinator session lives in, relative to the workspace (required)")
 	coordinatorFile := fs.String("coordinator-instructions", "", "file with the coordinator's instructions (required)")
 	if err := fs.Parse(args); err != nil {
@@ -88,6 +89,19 @@ func serve(args []string) error {
 		return fmt.Errorf("the directory of %w", err)
 	}
 	usagePath := filepath.Join(usageDir, filepath.Base(*usageFile))
+	var probeEvery time.Duration
+	switch *usageProbe {
+	case "":
+		return errors.New("-usage-probe is required: a duration or off")
+	case "off":
+	default:
+		if probeEvery, err = time.ParseDuration(*usageProbe); err != nil {
+			return fmt.Errorf("invalid -usage-probe %q: %w", *usageProbe, err)
+		}
+		if probeEvery <= 0 {
+			return fmt.Errorf("-usage-probe %q must be longer than zero, or off", *usageProbe)
+		}
+	}
 	if *coordinatorRepo == "" {
 		return errors.New("-coordinator-repo is required")
 	}
@@ -141,6 +155,18 @@ func serve(args []string) error {
 			}
 		}
 	}()
+	if probeEvery > 0 {
+		go func() {
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				if err := h.ProbeUsageIfStale(ctx, probeEvery); err != nil {
+					slog.Error("usage probe", "error", err)
+				}
+				cancel()
+				time.Sleep(probeEvery)
+			}
+		}()
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

@@ -73,6 +73,7 @@ func (s Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /api/sessions/{id}/{action}", s.sessionAction)
 	mux.HandleFunc("POST /api/flags/{id}/dismiss", s.dismissFlag)
 	mux.HandleFunc("POST /api/filed/{hash}/undo", s.undo)
+	mux.HandleFunc("POST /api/usage/refresh", s.refreshUsage)
 	return mux, nil
 }
 
@@ -254,6 +255,19 @@ func (s Server) undo(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("undid filing", "hash", r.PathValue("hash"))
 	writeJSON(w, map[string]string{"hash": r.PathValue("hash")})
+}
+
+func (s Server) refreshUsage(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	u, err := s.Harness.RefreshUsage(r.Context())
+	if err != nil {
+		fail(w, "refresh usage", err)
+		return
+	}
+	slog.Info("refreshed usage")
+	writeJSON(w, u)
 }
 
 // sameOrigin refuses a state-changing request that does not come from the

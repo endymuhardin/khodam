@@ -13,7 +13,7 @@ import (
 )
 
 const usage = `usage:
-  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -coordinator-repo REPO
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -usage-probe DURATION|off -coordinator-repo REPO
   khodam -url http://127.0.0.1:PORT board
   khodam -url URL item show ID
   khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked
@@ -31,6 +31,7 @@ const usage = `usage:
   khodam -url URL item sent ID -text TEXT           (logs an instruction already delivered by a session message)
   khodam -url URL session stop ID
   khodam -url URL undo HASH
+  khodam -url URL usage refresh    (gives the usage probe a turn now and prints the plan usage it reports)
   khodam statusline -out FILE    (status line command of started sessions: records the plan usage it is given)
 `
 

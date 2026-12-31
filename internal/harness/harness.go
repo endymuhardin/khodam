@@ -36,6 +36,7 @@ func (e ReasonRequired) Error() string { return e.Question }
 type Runner interface {
 	List(ctx context.Context) ([]runner.Session, error)
 	Start(ctx context.Context, repo, task, instruction string) (runner.Session, error)
+	StartProbe(ctx context.Context, repo, task, instruction string) (runner.Session, error)
 	Stop(ctx context.Context, id string) error
 	Send(ctx context.Context, id, text string) error
 	Remove(ctx context.Context, id string) error
@@ -62,6 +63,98 @@ type Harness struct {
 }
 
 const coordinatorTask = "coordinator"
+
+// probeTask names the session that takes a one-word turn at intervals so
+// that the plan usage on the board stays current. It lives in the
+// coordinator's repository.
+const probeTask = "usage-probe"
+
+// The probe's texts start with the relay prefix so that they never count as
+// Endy's own input.
+const (
+	probeInstruction = runner.RelayPrefix + "this session only measures the plan usage for the khodam harness. " +
+		"Reply with the single word ok to every message. Use no tools."
+	probeMessage = "ok"
+)
+
+func (h *Harness) ProbeName() string {
+	return runner.WorkerName(h.CoordinatorRepo, probeTask)
+}
+
+// ProbeUsage gives the probe session one small turn, which makes it report
+// the plan usage. It starts the session when none is running and removes
+// probe sessions that have ended.
+func (h *Harness) ProbeUsage(ctx context.Context) error {
+	h.forgetSessions()
+	sessions, err := h.Sessions(ctx)
+	if err != nil {
+		return err
+	}
+	defer h.forgetSessions()
+	var running *runner.Session
+	for i, s := range sessions {
+		if s.Name != h.ProbeName() || s.Kind != "background" {
+			continue
+		}
+		if !s.Ended() {
+			running = &sessions[i]
+			continue
+		}
+		if err := h.Runner.Remove(ctx, s.ID); err != nil {
+			return fmt.Errorf("remove ended usage probe %s: %w", s.ID, err)
+		}
+	}
+	if running != nil {
+		return h.Runner.Send(ctx, running.ID, probeMessage)
+	}
+	_, err = h.Runner.StartProbe(ctx, h.CoordinatorRepo, probeTask, probeInstruction)
+	return err
+}
+
+// ProbeUsageIfStale probes unless a session has reported the plan usage
+// within the given time: a session at work reports after each of its turns,
+// so a probe then adds nothing.
+func (h *Harness) ProbeUsageIfStale(ctx context.Context, within time.Duration) error {
+	now := h.Now()
+	u, err := h.Runner.Usage(now)
+	if err != nil {
+		return err
+	}
+	if u != nil && now.Sub(time.Unix(u.ReportedAt, 0)) < within {
+		return nil
+	}
+	return h.ProbeUsage(ctx)
+}
+
+// refreshLimit is how long RefreshUsage waits for the probe's report.
+const refreshLimit = time.Minute
+
+// RefreshUsage probes now and returns the plan usage once a session has
+// reported it.
+func (h *Harness) RefreshUsage(ctx context.Context) (*runner.Usage, error) {
+	asked := h.Now().Unix()
+	if err := h.ProbeUsage(ctx); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(refreshLimit)
+	for {
+		u, err := h.Runner.Usage(h.Now())
+		if err != nil {
+			return nil, err
+		}
+		if u != nil && u.ReportedAt >= asked {
+			return u, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("the usage probe took its turn but nothing was reported within %s", refreshLimit)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
 
 func (h *Harness) CoordinatorName() string {
 	return runner.WorkerName(h.CoordinatorRepo, coordinatorTask)
@@ -254,7 +347,8 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 		}
 	}
 	for _, s := range sessions {
-		if s.Name == b.CoordinatorName && s.Kind == "background" {
+		// The coordinator and the usage probe are the server's own sessions.
+		if (s.Name == b.CoordinatorName || s.Name == h.ProbeName()) && s.Kind == "background" {
 			claimed[s.SessionID] = true
 		}
 	}

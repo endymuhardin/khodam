@@ -49,8 +49,10 @@ type env struct {
 	data      string
 	home      string
 	environ   []string
-	// uploadsKeep is the -uploads-keep value; prepare may change it.
+	// uploadsKeep and usageProbe are the values of those settings; prepare
+	// may change them.
 	uploadsKeep string
+	usageProbe  string
 }
 
 func run(t *testing.T, dir string, name string, args ...string) string {
@@ -80,7 +82,7 @@ func gitRepo(t *testing.T, dir string) {
 func start(t *testing.T, prepare func(e *env)) *env {
 	t.Helper()
 	root := t.TempDir()
-	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home"), uploadsKeep: "1h"}
+	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home"), uploadsKeep: "1h", usageProbe: "off"}
 	e.data = filepath.Join(e.workspace, "notes", "board")
 	gitRepo(t, filepath.Join(e.workspace, "notes"))
 	gitRepo(t, filepath.Join(e.workspace, "alpha"))
@@ -110,7 +112,7 @@ func start(t *testing.T, prepare func(e *env)) *env {
 
 	var log bytes.Buffer
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
-		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
+		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-usage-probe", e.usageProbe, "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
 	cmd.Env = e.environ
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -380,6 +382,93 @@ func TestPlanUsageIsReportedByStartedSessions(t *testing.T) {
 	if b["usage"] != nil || len(b["problems"].([]any)) != 0 {
 		t.Fatalf("no usage file: usage %v problems %v", b["usage"], b["problems"])
 	}
+
+	// Refreshing on demand starts the probe session, then gives it a turn.
+	for _, turn := range []string{"start", "send"} {
+		asked := float64(time.Now().Unix())
+		out, err := e.cli("usage", "refresh")
+		var got m
+		if err != nil || json.Unmarshal([]byte(out), &got) != nil || got["reportedAt"].(float64) < asked || got["fiveHour"].(m)["usedPercentage"] != 23.5 {
+			t.Fatalf("usage refresh (%s): %v %s", turn, err, out)
+		}
+	}
+	if n := strings.Count(e.transcripts(), `"content":"From the coordinator: ok"`); n != 1 {
+		t.Fatalf("%d probe turns after one start and one refresh, want 1", n)
+	}
+	if e.board()["usage"] == nil || len(rows(e.board(), "untracked")) != 0 {
+		t.Fatalf("after a refresh: %v", e.board())
+	}
+}
+
+func TestUsageProbeIsSkippedWhileSessionsReport(t *testing.T) {
+	e := start(t, func(e *env) { e.usageProbe = "2s" })
+	turns := func() int { return strings.Count(e.transcripts(), `"content":"From the coordinator: ok"`) }
+	file := filepath.Join(e.root, "usage.json")
+	report := func() {
+		cmd := exec.Command(filepath.Join(binDir, "khodam"), "statusline", "-out", file)
+		cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"rate_limits":{"seven_day":{"used_percentage":50,"resets_at":%d}}}`, time.Now().Add(time.Hour).Unix()))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("statusline: %v %s", err, out)
+		}
+	}
+	// A session at work reports every half second: the probe stays quiet.
+	report()
+	before := turns()
+	for end := time.Now().Add(6 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		report()
+	}
+	if n := turns(); n != before {
+		t.Fatalf("%d probe turns while a session was reporting", n-before)
+	}
+	// Once reports stop, the probe takes over.
+	for deadline := time.Now().Add(15 * time.Second); turns() == before; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no probe turn after the reports stopped")
+		}
+	}
+}
+
+func TestUsageProbeTakesASmallTurnAtIntervals(t *testing.T) {
+	e := start(t, func(e *env) { e.usageProbe = "1s" })
+	probes := func() []m {
+		var all, out []m
+		if err := json.Unmarshal([]byte(e.claude(e.workspace, "agents")), &all); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range all {
+			if s["name"] == "notes:usage-probe" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); !ok(); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s did not happen; probes %v\n%s", what, probes(), e.transcripts())
+			}
+		}
+	}
+	wait("two probe turns", func() bool { return strings.Count(e.transcripts(), `"content":"From the coordinator: ok"`) >= 2 })
+	first := probes()
+	if len(first) != 1 || first[0]["status"] == "" {
+		t.Fatalf("probe sessions = %v", first)
+	}
+	if !strings.Contains(e.transcripts(), "From the coordinator: this session only measures the plan usage") {
+		t.Fatalf("the probe was not started with its instruction:\n%s", e.transcripts())
+	}
+	// It is the server's own session: not on the board, and not Endy's input.
+	b := e.board()
+	if len(rows(b, "untracked")) != 0 || len(rows(b, "items")) != 0 || len(rows(b, "flags")) != 0 {
+		t.Fatalf("the probe shows on the board: %v", b)
+	}
+	// An ended probe is replaced and removed from the runner's list.
+	e.claude(e.workspace, "stop", first[0]["id"].(string))
+	wait("a new probe session", func() bool {
+		now := probes()
+		return len(now) == 1 && now[0]["id"] != first[0]["id"] && now[0]["status"] != ""
+	})
 }
 
 func TestStoredImagesAreRemovedAfterTheKeepPeriod(t *testing.T) {
@@ -1189,7 +1278,7 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, "up"), 0o755)
 	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
 	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
-		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
+		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-usage-probe": "off", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
 	try := func(change func(map[string]string)) string {
 		args := []string{"serve"}
 		set := map[string]string{}
@@ -1219,6 +1308,11 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	}
 	if out := try(func(s map[string]string) { s["-listen"] = "0.0.0.0:7070" }); !strings.Contains(out, "must be a loopback address") {
 		t.Errorf("non-loopback listen: %q", out)
+	}
+	for _, every := range []string{"often", "0s", "-10m"} {
+		if out := try(func(s map[string]string) { s["-usage-probe"] = every }); !strings.Contains(out, "-usage-probe") || out == "STARTED" {
+			t.Errorf("-usage-probe %s: %q", every, out)
+		}
 	}
 	for _, keep := range []string{"soon", "0s", "-1h"} {
 		if out := try(func(s map[string]string) { s["-uploads-keep"] = keep }); !strings.Contains(out, "-uploads-keep") || out == "STARTED" {
