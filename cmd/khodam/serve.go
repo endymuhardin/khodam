@@ -40,6 +40,7 @@ func serve(args []string) error {
 	workspace := fs.String("workspace", "", "directory under which the repositories live (required)")
 	data := fs.String("data", "", "existing directory inside a git repository for item files and logs (required)")
 	uploads := fs.String("uploads", "", "existing directory, outside any repository, for images dropped into the page (required)")
+	uploadsKeep := fs.String("uploads-keep", "", "how long a stored image is kept before it is removed, e.g. 24h (required)")
 	coordinatorRepo := fs.String("coordinator-repo", "", "repository the coordinator session lives in, relative to the workspace (required)")
 	coordinatorFile := fs.String("coordinator-instructions", "", "file with the coordinator's instructions (required)")
 	if err := fs.Parse(args); err != nil {
@@ -67,6 +68,16 @@ func serve(args []string) error {
 	uploadDir, err := existingDir("uploads", *uploads)
 	if err != nil {
 		return err
+	}
+	if *uploadsKeep == "" {
+		return errors.New("-uploads-keep is required")
+	}
+	keep, err := time.ParseDuration(*uploadsKeep)
+	if err != nil {
+		return fmt.Errorf("invalid -uploads-keep %q: %w", *uploadsKeep, err)
+	}
+	if keep <= 0 {
+		return fmt.Errorf("-uploads-keep %q must be longer than zero", *uploadsKeep)
 	}
 	if *coordinatorRepo == "" {
 		return errors.New("-coordinator-repo is required")
@@ -104,10 +115,22 @@ func serve(args []string) error {
 	}
 	h := &harness.Harness{Store: st, Runner: claude, CoordinatorRepo: *coordinatorRepo, Now: time.Now}
 
-	handler, err := web.Server{Harness: h, Claude: claude, UploadDir: uploadDir}.Handler()
+	server := web.Server{Harness: h, Claude: claude, UploadDir: uploadDir, UploadKeep: keep}
+	handler, err := server.Handler()
 	if err != nil {
 		return err
 	}
+	// A stored image that cannot be removed is a reason not to start.
+	if err := server.SweepUploads(time.Now()); err != nil {
+		return fmt.Errorf("clean up -uploads: %w", err)
+	}
+	go func() {
+		for range time.Tick(min(keep, time.Minute)) {
+			if err := server.SweepUploads(time.Now()); err != nil {
+				slog.Error("clean up uploads", "error", err)
+			}
+		}
+	}()
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

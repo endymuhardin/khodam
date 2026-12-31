@@ -36,6 +36,9 @@ type Server struct {
 	// UploadDir receives images dropped or pasted into the page. It must
 	// exist and must lie outside any repository.
 	UploadDir string
+	// UploadKeep is how long a stored image is kept before SweepUploads
+	// removes it.
+	UploadKeep time.Duration
 }
 
 const maxUpload = 20 << 20
@@ -263,6 +266,40 @@ func (s Server) repos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, repos)
+}
+
+// storedName matches the names upload gives its files. Nothing else in the
+// folder is touched by the sweep.
+var storedName = regexp.MustCompile(`^\d{8}-\d{6}-[0-9a-f]{8}\.(png|jpg|gif|webp)$`)
+
+// SweepUploads removes stored images last written more than UploadKeep
+// before now. The image is only needed until the session has read it; the
+// conversation keeps its own copy.
+func (s Server) SweepUploads(now time.Time) error {
+	entries, err := os.ReadDir(s.UploadDir)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !storedName.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if age := now.Sub(info.ModTime()); age > s.UploadKeep {
+			path := filepath.Join(s.UploadDir, entry.Name())
+			if err := os.Remove(path); err != nil {
+				failed = append(failed, err)
+				continue
+			}
+			slog.Info("removed upload", "path", path, "age", age.Round(time.Second).String())
+		}
+	}
+	return errors.Join(failed...)
 }
 
 // upload stores one image and answers with its absolute path, which the page

@@ -8,7 +8,7 @@ import (
 )
 
 const usage = `usage:
-  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -coordinator-repo REPO
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -coordinator-repo REPO
   khodam -url http://127.0.0.1:PORT board
   khodam -url URL item show ID
   khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked

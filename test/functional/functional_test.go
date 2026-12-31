@@ -6,6 +6,7 @@ package functional
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,6 +49,8 @@ type env struct {
 	data      string
 	home      string
 	environ   []string
+	// uploadsKeep is the -uploads-keep value; prepare may change it.
+	uploadsKeep string
 }
 
 func run(t *testing.T, dir string, name string, args ...string) string {
@@ -77,7 +80,7 @@ func gitRepo(t *testing.T, dir string) {
 func start(t *testing.T, prepare func(e *env)) *env {
 	t.Helper()
 	root := t.TempDir()
-	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home")}
+	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home"), uploadsKeep: "1h"}
 	e.data = filepath.Join(e.workspace, "notes", "board")
 	gitRepo(t, filepath.Join(e.workspace, "notes"))
 	gitRepo(t, filepath.Join(e.workspace, "alpha"))
@@ -107,7 +110,7 @@ func start(t *testing.T, prepare func(e *env)) *env {
 
 	var log bytes.Buffer
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
-		"-uploads", filepath.Join(root, "uploads"), "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
+		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
 	cmd.Env = e.environ
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -321,6 +324,65 @@ func TestInvalidItemsAreRefusedWithTheReason(t *testing.T) {
 	e.mustPost("/api/items", item("alpha", "a", "light"))
 	if code, v := e.post("/api/items", item("alpha", "a", "light")); code != 422 || !strings.Contains(fmt.Sprint(v["text"]), "already exists") {
 		t.Fatalf("duplicate: %d %v", code, v)
+	}
+}
+
+func TestStoredImagesAreRemovedAfterTheKeepPeriod(t *testing.T) {
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	var old, recent, foreign string
+	e := start(t, func(e *env) {
+		e.uploadsKeep = "3s"
+		dir := filepath.Join(e.root, "uploads")
+		old = filepath.Join(dir, "20200101-000000-0123abcd.png")
+		recent = filepath.Join(dir, "20200101-000001-0123abcd.png")
+		foreign = filepath.Join(dir, "kept.png")
+		hourAgo := time.Now().Add(-time.Hour)
+		for path, written := range map[string]time.Time{old: hourAgo, foreign: hourAgo, recent: time.Now().Add(time.Hour)} {
+			if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, written, written); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if exists(old) {
+		t.Error("an image older than the keep period was still there after start")
+	}
+	if !exists(recent) {
+		t.Error("an image within the keep period was removed")
+	}
+
+	png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+	req, _ := http.NewRequest("POST", e.base+"/api/uploads", bytes.NewReader(png))
+	req.Header.Set("Origin", e.base)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored struct{ Path string }
+	if err := json.NewDecoder(res.Body).Decode(&stored); err != nil || res.StatusCode != 200 {
+		t.Fatalf("upload: status %d, %v", res.StatusCode, err)
+	}
+	res.Body.Close()
+	if !exists(stored.Path) {
+		t.Fatalf("uploaded image %q is not there", stored.Path)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for exists(stored.Path) {
+		if time.Now().After(deadline) {
+			t.Fatal("the uploaded image was not removed after the keep period")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !exists(foreign) {
+		t.Error("a file the app did not store was removed")
+	}
+	if !exists(recent) {
+		t.Error("an image within the keep period was removed")
 	}
 }
 
@@ -861,7 +923,7 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, "up"), 0o755)
 	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
 	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
-		"-uploads": filepath.Join(root, "up"), "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
+		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
 	try := func(change func(map[string]string)) string {
 		args := []string{"serve"}
 		set := map[string]string{}
@@ -891,6 +953,11 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	}
 	if out := try(func(s map[string]string) { s["-listen"] = "0.0.0.0:7070" }); !strings.Contains(out, "must be a loopback address") {
 		t.Errorf("non-loopback listen: %q", out)
+	}
+	for _, keep := range []string{"soon", "0s", "-1h"} {
+		if out := try(func(s map[string]string) { s["-uploads-keep"] = keep }); !strings.Contains(out, "-uploads-keep") || out == "STARTED" {
+			t.Errorf("-uploads-keep %s: %q", keep, out)
+		}
 	}
 	if out := try(func(s map[string]string) { s["-data"] = filepath.Join(root, "up") }); !strings.Contains(out, "not inside a git repository") {
 		t.Errorf("data outside a repository: %q", out)

@@ -24,7 +24,7 @@ sessions across repositories.
 make build
 ./khodam serve -listen 127.0.0.1:7070 -workspace ~/workspace \
   -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
-  -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
+  -uploads-keep 24h -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
 ```
 
 Every setting is required; there are no defaults.
@@ -40,6 +40,11 @@ Every setting is required; there are no defaults.
 - `-uploads`: existing directory outside any repository. Images dropped on
   or pasted into the page are stored there and their path is typed into the
   session.
+- `-uploads-keep`: how long a stored image is kept, as a Go duration
+  (`90m`, `24h`). Images older than this are removed at start and then
+  every minute, or every `-uploads-keep` if that is shorter. Only files the
+  app stored are removed. The session's conversation keeps its own copy of
+  an image it has read.
 - `-coordinator-repo`: repository, relative to the workspace, in which the
   coordinator session `<repo>:coordinator` runs.
 - `-coordinator-instructions`: file the coordinator is told to read when it
