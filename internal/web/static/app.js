@@ -204,7 +204,7 @@ function clock(iso) { return iso.slice(11, 16); }
 function label(value) { return value.charAt(0).toUpperCase() + value.slice(1).replace(/-/g, " "); }
 
 function workerText(worker) {
-  if (!worker) return "no session";
+  if (!worker) return "no worker";
   if (!worker.running) return "stopped; its conversation is kept";
   if (worker.status === "waiting" || worker.state === "blocked") return "waiting on you" + (worker.waitingFor ? ": " + worker.waitingFor : "");
   if (worker.state === "working" || worker.status === "busy") return "working";
@@ -238,7 +238,7 @@ function select(key) {
 // -------------------------------------------------------------------- list
 
 function listRow(key, name, opts) {
-  const r = el("div", "row" + (opts.child ? " child" : "") + (opts.need ? " need" : "") + (opts.draft ? " draft" : "") +
+  const r = el("div", "row" + (opts.child ? " child" : "") + (opts.run ? " run" : "") + (opts.need ? " need" : "") + (opts.draft ? " draft" : "") +
     (opts.fade ? " fade" + opts.fade : "") + (opts.pin ? " pin" : "") + (key === selected ? " selected" : ""));
   r.title = name + (opts.draft ? " (draft: confirm weight and value)" : "");
   r.dataset.key = key;
@@ -254,7 +254,9 @@ function listRow(key, name, opts) {
 }
 
 function itemRow(row, child) {
-  const opts = { child, need: row.needsYou, draft: row.draft, fade: row.fade };
+  // A system carries the mark when a worker of one of its members runs.
+  const workers = row.kind === "system" ? board.items.filter((r) => r.system === row.id).map((r) => r.worker) : [row.worker];
+  const opts = { child, need: row.needsYou, draft: row.draft, fade: row.fade, run: workers.some((w) => w && w.running) };
   if (row.state === "waiting") {
     opts.meta = row.waitingDays + " d";
     opts.metaTitle = "days since last contact";
@@ -279,18 +281,23 @@ function renderList() {
   const scroll = list.scrollTop;
   list.replaceChildren();
   const c = board.coordinator;
-  list.appendChild(listRow("coordinator", "Coordinator", { pin: true, need: c && c.running && (c.status === "waiting" || c.state === "blocked") }));
+  list.appendChild(listRow("coordinator", "Coordinator", { pin: true, run: c && c.running, need: c && c.running && (c.status === "waiting" || c.state === "blocked") }));
 
+  // A system is listed where its most active member is, with all its
+  // members under it; without members, by its own state.
+  const section = (r) => {
+    if (r.kind !== "system") return r.state === "active" && r.needsYou && !r.system ? "NEEDS YOU" : r.state.toUpperCase();
+    const states = board.items.filter((m) => m.system === r.id).map((m) => m.state);
+    return (states.length ? ["active", "waiting", "parked"].find((s) => states.includes(s)) : r.state).toUpperCase();
+  };
   const top = board.items.filter((r) => !r.system);
-  const groups = [
-    ["NEEDS YOU", top.filter((r) => r.state === "active" && r.needsYou && r.kind !== "system")],
-    ["ACTIVE", top.filter((r) => r.state === "active" && !(r.needsYou && r.kind !== "system"))],
-    ["WAITING", top.filter((r) => r.state === "waiting")],
-    ["PARKED", top.filter((r) => r.state === "parked")],
-  ];
-  for (const [title, rows] of groups) {
+  for (const title of ["NEEDS YOU", "ACTIVE", "WAITING", "PARKED"]) {
+    const rows = top.filter((r) => section(r) === title);
+    // The count is of items; a system is a grouping, not an item of work.
+    const count = board.items.filter((r) => r.kind !== "system" && section(r) === title).length;
     if (rows.length === 0 && title === "NEEDS YOU") continue;
-    const h = el("h2", "toggle", (collapsed[title] ? "▸ " : "") + title + " (" + rows.length + ")");
+    const h = el("h2", "toggle", (collapsed[title] ? "▸ " : "") + title + " (" + count + ")");
+    h.title = "Items in this state. A system is listed where its most active member is.";
     h.onclick = () => { collapsed[title] = !collapsed[title]; renderList(); };
     list.appendChild(h);
     if (collapsed[title]) continue;
@@ -307,7 +314,7 @@ function renderList() {
     list.appendChild(h);
     if (!collapsed.UNTRACKED) {
       for (const w of board.untracked) {
-        list.appendChild(listRow("session:" + w.sessionId, w.name, { need: w.status === "waiting" || w.state === "blocked" }));
+        list.appendChild(listRow("session:" + w.sessionId, w.name, { run: true, need: w.status === "waiting" || w.state === "blocked" }));
       }
     }
   }
@@ -429,7 +436,7 @@ function renderCentre() {
   } else if (worker) {
     setStatus(sel.name + "  ·  " + (worker.running ? "running in another terminal, not shown here" : "ended"));
   } else {
-    setStatus(sel.name + "  ·  no session");
+    setStatus(sel.name + "  ·  " + (sel.kind === "item" ? sel.row.state + ", no worker" : "no session"));
   }
 
   if (sel.kind === "coordinator") {
@@ -445,7 +452,28 @@ function renderCentre() {
     return;
   }
 
+  // The list holds items, so an item always shows what is known about it:
+  // its state, its newest notes and, once its worker has ended, the
+  // worker's last reply.
   const row = sel.row;
+  const known = detail && detail.item.id === row.id ? detail : null;
+  const since = known && known.stateSince ? " since " + shortDate(known.stateSince) : "";
+  const facts = [
+    row.state === "waiting"
+      ? "Waiting on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)"
+      : label(row.state) + since,
+    row.due ? "Due " + shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "No due date",
+  ];
+  noteSection(note, row.kind === "system" ? "SYSTEM" : "ITEM", facts.join("\n"));
+  if (row.kind !== "system") {
+    note.appendChild(el("div", "dim", !worker ? (row.repo ? "No worker." : "No worker: the item has no repository and is tracked by its notes.")
+      : worker.attachable ? "Its worker has stopped. Resume continues the conversation." : "Its worker has ended."));
+  }
+  if (known) {
+    noteSection(note, "LATEST NOTES", "");
+    if (known.notes.length === 0) note.appendChild(el("div", "dim", "No notes yet."));
+    for (const n of known.notes) note.appendChild(el("div", "itemNote", shortDate(n.time) + "  " + n.text));
+  }
   if (row.kind === "system") {
     const members = board.items.filter((r) => r.system === row.id);
     noteSection(note, "MEMBERS", members.length
@@ -453,9 +481,9 @@ function renderCentre() {
       : "No items belong to this system yet.");
     note.appendChild(el("div", "dim", "\nSelect a member in the list to bring its session here."));
   }
-  if (detail && detail.item.id === row.id) {
-    if (detail.note) noteSection(note, "HANDOFF NOTE", detail.note.trim());
-    if (detail.lastReply) noteSection(note, "WORKER'S LAST REPLY", detail.lastReply);
+  if (known) {
+    if (known.note) noteSection(note, "HANDOFF NOTE", known.note.trim());
+    if (known.lastReply) noteSection(note, "WORKER'S LAST REPLY", known.lastReply);
   }
   if (row.state === "active" && row.repo && !worker) {
     note.appendChild(el("h3", "", "START ITS WORKER"));
@@ -477,7 +505,6 @@ function renderCentre() {
     };
     note.appendChild(form);
   }
-  if (note.childElementCount === 0) note.appendChild(el("div", "dim", "This item has no running session."));
 }
 
 // ------------------------------------------------------------------- right

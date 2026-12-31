@@ -535,6 +535,47 @@ func (e *env) eventually(what string, ok func(b m) bool) m {
 	}
 }
 
+func TestItemDetailCarriesStateSinceAndTheNewestNotes(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", with(item("alpha", "plan", "light"), m{"instruction": ""}))
+	detail := func() m {
+		code, out := e.do("GET", "/api/items/alpha-plan", "", nil)
+		var d m
+		if code != 200 || json.Unmarshal(out, &d) != nil {
+			t.Fatalf("detail: %d %s", code, out)
+		}
+		return d
+	}
+	d := detail()
+	created := d["item"].(m)["created"]
+	if d["stateSince"] != created || len(rows(d, "notes")) != 0 {
+		t.Fatalf("new item: stateSince %v (created %v), notes %v", d["stateSince"], created, d["notes"])
+	}
+	for _, text := range []string{"one", "two", "three", "four"} {
+		e.mustPost("/api/items/alpha-plan/note", m{"text": text})
+	}
+	time.Sleep(1100 * time.Millisecond) // the log's times have one-second precision
+	e.mustPost("/api/items/alpha-plan/wait", m{"on": "the supplier"})
+	e.mustPost("/api/items/alpha-plan/edit", m{"title": "Plan the move"})
+	d = detail()
+	var notes []string
+	for _, n := range rows(d, "notes") {
+		notes = append(notes, n["text"].(string))
+	}
+	if strings.Join(notes, ",") != "four,three,two" {
+		t.Errorf("notes = %v, want the newest three, newest first", notes)
+	}
+	var waiting string
+	for _, ev := range rows(d, "log") {
+		if ev["type"] == "waiting" {
+			waiting = ev["time"].(string)
+		}
+	}
+	if waiting == "" || d["stateSince"] != waiting || d["stateSince"] == created {
+		t.Errorf("stateSince = %v, want the time of the waiting event %q; an edit does not move it", d["stateSince"], waiting)
+	}
+}
+
 func TestSessionStartedByHandIsUntrackedUntilAdopted(t *testing.T) {
 	e := start(t, nil)
 	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "side quest", "look around")

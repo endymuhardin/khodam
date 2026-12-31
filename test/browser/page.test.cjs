@@ -215,6 +215,9 @@ test("/exit ends the session; the item stays and offers Resume", async (t) => {
   assert.equal(await page.locator("#term").isHidden(), true);
   assert.equal((await api("/api/board")).items[0].worker.running, false);
   assert.deepEqual(await group(page, "ACTIVE"), ["alpha:short"]);
+  assert.doesNotMatch(await row(page, "alpha:short").getAttribute("class"), /\brun\b/);
+  await expectText(page.locator("#note"), "Its worker has stopped");
+  await expectText(page.locator("#note"), "WORKER'S LAST REPLY");
   await page.click("#barButtons button:has-text('Resume')");
   await expectText(terminal(page), "FAKE SESSION alpha:short");
   await expectText(page.locator("#status"), "idle");
@@ -259,6 +262,33 @@ test("an active item without a session offers to start its worker", async (t) =>
   await expectText(terminal(page), "FAKE SESSION alpha:later");
 });
 
+test("an item without a worker shows its state, due date and newest notes", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("", "", "light", { title: "Health check", instruction: "", dueDate: "2031-05-05", dueHardness: "hard" }));
+  for (const text of ["first note", "second note", "third note", "fourth note"]) await api("/api/items/health-check/note", { text });
+  await api("/api/items", item("", "", "light", { title: "Quiet one", instruction: "" }));
+  await api("/api/items", item("", "", "light", { title: "Visa letter", state: "waiting", waitingOn: "the embassy", instruction: "" }));
+  await page.reload();
+  await row(page, "Health check").click();
+  await expectText(page.locator("#status"), "Health check  ·  active, no worker");
+  const note = page.locator("#note");
+  await expectText(note, "Active since ");
+  const text = await note.innerText();
+  for (const want of ["ITEM", "Due 5 May (hard, ", "No worker: the item has no repository and is tracked by its notes.", "LATEST NOTES", "fourth note", "third note", "second note"]) {
+    assert.ok(text.includes(want), want + " missing in:\n" + text);
+  }
+  assert.ok(!text.includes("first note"), "only the newest notes are shown");
+  assert.ok(text.indexOf("fourth note") < text.indexOf("second note"), "newest first");
+  assert.doesNotMatch(await row(page, "Health check").getAttribute("class"), /\brun\b/);
+  assert.match(await row(page, "Coordinator").getAttribute("class"), /\brun\b/);
+
+  await row(page, "Quiet one").click();
+  await expectText(note, "No notes yet.");
+  await expectText(note, "No due date");
+  await row(page, "Visa letter").click();
+  await expectText(note, "Waiting on the embassy since ");
+});
+
 test("reaching the load limit asks for a reason and raises a banner that is dismissed once", async (t) => {
   const e = await start(t);
   const { page, api } = e;
@@ -294,13 +324,23 @@ test("reaching the load limit asks for a reason and raises a banner that is dism
 
 test("systems expand to their members and carry the sum of their load", async (t) => {
   const { page, api } = await start(t);
-  await api("/api/items", item("", "", "", { title: "Payment stack", kind: "system", instruction: "" }));
+  // The system's own state is parked; it is listed where its most active member is.
+  await api("/api/items", item("", "", "", { title: "Payment stack", kind: "system", state: "parked", instruction: "" }));
   await api("/api/items", item("alpha", "gateway", "heavy", { system: "payment-stack" }));
   await api("/api/items", item("group/beta", "ledger", "light", { system: "payment-stack", instruction: "ASK which ledger" }));
   await api("/api/items", item("alpha", "refunds", "heavy", { system: "payment-stack", state: "parked", instruction: "" }));
   await page.reload();
   await expectText(page.locator("#list"), "Payment stack");
   assert.deepEqual(await group(page, "ACTIVE"), ["▾ Payment stack", "alpha:gateway", "alpha:refunds", "beta:ledger"]);
+  // Headings count items by their own state, wherever they are listed.
+  await expectText(page.locator("#list h2"), "ACTIVE (2)");
+  await expectText(page.locator("#list h2"), "PARKED (1)");
+  await page.locator("#list h2", { hasText: "PARKED" }).click();
+  assert.deepEqual(await group(page, "PARKED"), []);
+  // Rows with a running worker carry a mark; so does their system.
+  for (const [name, running] of [["Payment stack", true], ["alpha:gateway", true], ["beta:ledger", true], ["alpha:refunds", false]]) {
+    assert.equal(/\brun\b/.test(await row(page, name).getAttribute("class")), running, name);
+  }
   assert.equal(await row(page, "alpha:refunds").locator(".meta").innerText(), "parked");
   assert.equal(await row(page, "Payment stack").locator(".meta").innerText(), "▮▮▮");
   assert.match(await row(page, "beta:ledger").getAttribute("class"), /child.*need|need.*child/);

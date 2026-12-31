@@ -969,7 +969,17 @@ type Detail struct {
 	Note      string        `json:"note"`
 	LastReply string        `json:"lastReply"`
 	Log       []store.Event `json:"log"`
+	// StateSince is when the item entered its current state, empty when the
+	// log holds no such event.
+	StateSince string `json:"stateSince"`
+	// Notes are the newest notes, newest first. They are the item's summary.
+	Notes []store.Event `json:"notes"`
 }
+
+// latestNotes is how many notes the detail carries in full.
+const latestNotes = 3
+
+var stateEvents = map[string]bool{"created": true, "adopted": true, "activated": true, "parked": true, "waiting": true}
 
 func (h *Harness) Detail(ctx context.Context, id string) (Detail, error) {
 	board, err := h.Board(ctx)
@@ -980,13 +990,21 @@ func (h *Harness) Detail(ctx context.Context, id string) (Detail, error) {
 		if row.ID != id {
 			continue
 		}
-		d := Detail{Row: row, Log: []store.Event{}}
+		d := Detail{Row: row, Log: []store.Event{}, Notes: []store.Event{}}
 		if d.Note, err = h.Store.Note(id); err != nil {
 			return d, err
 		}
 		events, err := h.Store.Events(id)
 		if err != nil {
 			return d, err
+		}
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i].Type == "note" && len(d.Notes) < latestNotes {
+				d.Notes = append(d.Notes, events[i])
+			}
+			if stateEvents[events[i].Type] && d.StateSince == "" {
+				d.StateSince = events[i].Time
+			}
 		}
 		if len(events) > 20 {
 			events = events[len(events)-20:]
