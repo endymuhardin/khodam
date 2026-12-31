@@ -790,6 +790,112 @@ func (h *Harness) Note(id, text string) (store.Item, error) {
 	return it, err
 }
 
+// Changes are the fields an edit sets. A nil field is left as it is.
+type Changes struct {
+	Title       *string `json:"title"`
+	Weight      *string `json:"weight"`
+	Value       *string `json:"value"`
+	DueDate     *string `json:"dueDate"`
+	DueHardness *string `json:"dueHardness"`
+	// ClearDue removes the due date.
+	ClearDue bool `json:"clearDue"`
+	// Confirmed removes the draft mark.
+	Confirmed bool   `json:"confirmed"`
+	Reason    string `json:"reason"`
+}
+
+func dueText(d *store.Due) string {
+	if d == nil {
+		return "none"
+	}
+	return d.Date + " " + d.Hardness
+}
+
+// Edit changes an item's title, weight, value, due date or draft mark. The
+// id stays as it is.
+func (h *Harness) Edit(id string, c Changes) (store.Item, error) {
+	it, err := h.Store.Item(id)
+	if err != nil {
+		return it, err
+	}
+	if it.State == store.StateClosed {
+		return it, errors.New("item is closed; a closed item is not edited")
+	}
+	old := it
+	var changed []string
+	set := func(name string, field *string, to *string) {
+		if to == nil {
+			return
+		}
+		if v := strings.TrimSpace(*to); v != *field {
+			changed = append(changed, fmt.Sprintf("%s: %q -> %q", name, *field, v))
+			*field = v
+		}
+	}
+	set("title", &it.Title, c.Title)
+	set("weight", &it.Weight, c.Weight)
+	set("value", &it.Value, c.Value)
+	switch {
+	case c.ClearDue && (c.DueDate != nil || c.DueHardness != nil):
+		return it, errors.New("a due date is either cleared or set, not both")
+	case c.ClearDue:
+		if it.Due == nil {
+			return it, errors.New("item has no due date to clear")
+		}
+		it.Due = nil
+	case c.DueDate != nil || c.DueHardness != nil:
+		due := store.Due{}
+		if it.Due != nil {
+			due = *it.Due
+		} else if c.DueDate == nil {
+			return it, errors.New("item has no due date; a hardness needs a date")
+		}
+		if c.DueDate != nil {
+			due.Date = *c.DueDate
+		}
+		if c.DueHardness != nil {
+			due.Hardness = *c.DueHardness
+		}
+		it.Due = &due
+	}
+	if was, is := dueText(old.Due), dueText(it.Due); was != is {
+		changed = append(changed, "due: "+was+" -> "+is)
+	}
+	if c.Confirmed {
+		if !it.Draft {
+			return it, errors.New("item is not a draft")
+		}
+		it.Draft = false
+		changed = append(changed, "draft confirmed")
+	}
+	if len(changed) == 0 {
+		return it, errors.New("nothing changes: the item already has these values")
+	}
+	it.Updated = h.stamp()
+	if err := it.Validate(); err != nil {
+		return it, err
+	}
+	reason := strings.TrimSpace(c.Reason)
+	before := h.currentLoad()
+	after := before - old.Load() + it.Load()
+	if after > before && after >= LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("This change brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	}
+	if err := h.Store.Save(it); err != nil {
+		return it, err
+	}
+	if err := h.record(it, "edited", strings.Join(changed, "; "), reason); err != nil {
+		return it, err
+	}
+	if after != before {
+		if err := h.prioritise(it, "reweighted", reason, before, after); err != nil {
+			return it, err
+		}
+	}
+	_, err = h.Store.Commit("edit " + it.ID)
+	return it, err
+}
+
 // Adopt turns an untracked session into an item.
 func (h *Harness) Adopt(ctx context.Context, sessionID string, n NewItem) (store.Item, error) {
 	sessions, err := h.Sessions(ctx)

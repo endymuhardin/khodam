@@ -72,8 +72,14 @@ khodam -url http://127.0.0.1:7070 board
 khodam -url http://127.0.0.1:7070 item create -kind item -state active \
   -repo <repo> -task <task> -weight heavy -value paid-delivery -instruction "..."
 khodam -url http://127.0.0.1:7070 item park <id> -reason "..."
+khodam -url http://127.0.0.1:7070 item edit <id> -due 2031-03-04 -hardness hard
 khodam -url http://127.0.0.1:7070 item send <id> -instruction "..."
 ```
+
+`item edit` changes only the fields that are given: `-title`, `-weight`,
+`-value`, `-due`, `-hardness`; `-no-due` removes the due date and
+`-confirmed` removes the draft mark. The id does not change. Each edit is
+logged on the item and committed.
 
 `item send` relays an instruction to the item's running worker. Claude Code
 has no command for that, so the server opens the session in a

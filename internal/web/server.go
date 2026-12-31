@@ -68,6 +68,7 @@ func (s Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /api/board", s.board)
 	mux.HandleFunc("GET /api/items/{id}", s.item)
 	mux.HandleFunc("POST /api/items", s.createItem)
+	mux.HandleFunc("POST /api/items/{id}/edit", s.editItem)
 	mux.HandleFunc("POST /api/items/{id}/{action}", s.itemAction)
 	mux.HandleFunc("POST /api/sessions/{id}/{action}", s.sessionAction)
 	mux.HandleFunc("POST /api/flags/{id}/dismiss", s.dismissFlag)
@@ -133,6 +134,24 @@ func (s Server) createItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("created item", "id", it.ID)
+	writeJSON(w, it)
+}
+
+func (s Server) editItem(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(w, r) {
+		return
+	}
+	var req harness.Changes
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	it, err := s.Harness.Edit(id, req)
+	if err != nil {
+		fail(w, "edit item "+id, err)
+		return
+	}
+	slog.Info("item action", "id", id, "action", "edit")
 	writeJSON(w, it)
 }
 

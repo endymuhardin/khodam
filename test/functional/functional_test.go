@@ -918,6 +918,106 @@ func TestCommandLineClientDrivesTheSameBoard(t *testing.T) {
 	}
 }
 
+func TestEditChangesAnItemAfterCreation(t *testing.T) {
+	e := start(t, nil)
+	if out, err := e.cli("item", "create", "-kind", "item", "-state", "active", "-title", "Renew the domain", "-weight", "light", "-value", "obligation", "-draft"); err != nil {
+		t.Fatalf("create: %v\n%s", err, out)
+	}
+	const id = "renew-the-domain"
+	row := func() m { return find(rows(e.board(), "items"), "id", id) }
+	edit := func(args ...string) (string, error) {
+		return e.cli(append([]string{"item", "edit", id}, args...)...)
+	}
+	refused := func(want string, args ...string) {
+		t.Helper()
+		before := fmt.Sprint(row())
+		if out, err := edit(args...); err == nil || !strings.Contains(out, want) {
+			t.Errorf("edit %v: %v %q, want an error with %q", args, err, out, want)
+		}
+		if after := fmt.Sprint(row()); after != before {
+			t.Errorf("a refused edit %v changed the item:\n%s\n%s", args, before, after)
+		}
+	}
+
+	refused("nothing changes")
+	refused("nothing changes", "-title", "Renew the domain")
+	refused("a hardness needs a date", "-hardness", "hard")
+	refused("no due date to clear", "-no-due")
+	refused("invalid due hardness", "-due", "2031-03-04")
+	refused("invalid due date", "-due", "4 March", "-hardness", "hard")
+	refused("invalid weight", "-weight", "huge")
+	refused("invalid value", "-value", "fun")
+	refused("title is required", "-title", " ")
+
+	if out, err := edit("-due", "2031-03-04", "-hardness", "soft"); err != nil {
+		t.Fatalf("set due: %v\n%s", err, out)
+	}
+	b := e.board()
+	if d := rows(b, "deadlines"); len(d) != 0 {
+		// The deadlines list covers the next 14 days only.
+		t.Fatalf("deadlines = %v", d)
+	}
+	if due := row()["due"].(m); due["date"] != "2031-03-04" || due["hardness"] != "soft" {
+		t.Fatalf("due = %v", due)
+	}
+	if out, err := edit("-hardness", "hard"); err != nil {
+		t.Fatalf("change hardness alone: %v\n%s", err, out)
+	}
+	if out, err := edit("-due", "2031-04-05"); err != nil {
+		t.Fatalf("change date alone: %v\n%s", err, out)
+	}
+	if due := row()["due"].(m); due["date"] != "2031-04-05" || due["hardness"] != "hard" {
+		t.Fatalf("due = %v", due)
+	}
+	refused("either cleared or set", "-no-due", "-due", "2031-05-06")
+	if out, err := edit("-no-due"); err != nil {
+		t.Fatalf("clear due: %v\n%s", err, out)
+	}
+	if due, ok := row()["due"]; ok {
+		t.Fatalf("due after clearing = %v", due)
+	}
+
+	if out, err := edit("-title", "Renew two domains", "-value", "own-product", "-weight", "heavy", "-confirmed"); err != nil {
+		t.Fatalf("edit title, value, weight: %v\n%s", err, out)
+	}
+	r := row()
+	if r["id"] != id || r["title"] != "Renew two domains" || r["value"] != "own-product" || r["weight"] != "heavy" || r["load"].(float64) != 2 || r["draft"] != nil {
+		t.Fatalf("row = %v", r)
+	}
+	refused("not a draft", "-confirmed")
+
+	out, _ := e.cli("item", "show", id)
+	for _, want := range []string{`title: \"Renew the domain\" -\u003e \"Renew two domains\"`, `due: none -\u003e 2031-03-04 soft`, `due: 2031-04-05 hard -\u003e none`, `draft confirmed`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("item log lacks %s:\n%s", want, out)
+		}
+	}
+	if log := e.gitLog(); strings.Count(log, "khodam: edit "+id) != 5 {
+		t.Errorf("edits are not committed one by one:\n%s", log)
+	}
+
+	// Raising the weight is a priority choice: at the limit it needs a reason.
+	if out, err := edit("-weight", "light"); err != nil {
+		t.Fatalf("lower the weight: %v\n%s", err, out)
+	}
+	for _, task := range []string{"one", "two", "three"} {
+		e.mustPost("/api/items", item("alpha", task, "heavy"))
+	} // load 7
+	refused("a reason is required", "-weight", "heavy")
+	if out, err := edit("-weight", "heavy", "-reason", "the registrar changed its terms"); err != nil {
+		t.Fatalf("raise the weight with a reason: %v\n%s", err, out)
+	}
+	log, _ := os.ReadFile(filepath.Join(e.data, "log", "priority.jsonl"))
+	if !strings.Contains(string(log), `"action":"reweighted","reason":"the registrar changed its terms","load_before":7,"load_after":8`) {
+		t.Fatalf("priority log lacks the weight change:\n%s", log)
+	}
+
+	e.mustPost("/api/items/"+id+"/close", m{"outcome": "renewed"})
+	if out, err := edit("-title", "Later"); err == nil || !strings.Contains(out, "closed") {
+		t.Errorf("editing a closed item: %v %q", err, out)
+	}
+}
+
 func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	root := t.TempDir()
 	gitRepo(t, filepath.Join(root, "ws", "notes"))

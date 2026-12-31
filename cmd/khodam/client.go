@@ -114,7 +114,7 @@ func client(args []string) error {
 
 func item(a api, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: item show|create|activate|park|wait|close|note|start|send ...")
+		return errors.New("usage: item show|create|edit|activate|park|wait|close|note|start|send ...")
 	}
 	verb := args[0]
 	fs := flag.NewFlagSet("item "+verb, flag.ContinueOnError)
@@ -145,6 +145,37 @@ func item(a api, args []string) error {
 	id := args[1]
 	if verb == "show" {
 		out, err := a.call("GET", "/api/items/"+url.PathEscape(id), nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
+	}
+	if verb == "edit" {
+		// Only the flags that are given are sent; the rest of the item stays.
+		names := map[string]string{"title": "title", "weight": "weight", "value": "value", "due": "dueDate", "hardness": "dueHardness", "reason": "reason"}
+		for name := range names {
+			fs.String(name, "", "")
+		}
+		fs.Bool("no-due", false, "remove the due date")
+		fs.Bool("confirmed", false, "remove the draft mark")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("item edit: unexpected argument %q", fs.Arg(0))
+		}
+		body := map[string]any{}
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "no-due":
+				body["clearDue"] = f.Value.String() == "true"
+			case "confirmed":
+				body["confirmed"] = f.Value.String() == "true"
+			default:
+				body[names[f.Name]] = f.Value.String()
+			}
+		})
+		out, err := a.call("POST", "/api/items/"+url.PathEscape(id)+"/edit", body)
 		if err != nil {
 			return err
 		}
