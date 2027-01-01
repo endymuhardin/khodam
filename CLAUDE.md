@@ -3,26 +3,19 @@
 Read `README.md` first: what the app does, how to run and test it, and the
 package layout.
 
-## Where the decisions are
-
-The design record is outside this repository:
-`~/workspace/life/_system/work-harness-design.md`. Its "Resume here" section
-gives the current state and what is not yet verified. Every design decision
-is marked SETTLED, PROPOSED, OPEN, SUPERSEDED or DEFERRED. Do not re-open a
-SETTLED one; when a decision changes, edit its section and add a row to the
-amendment log there. That file is in another repository with its own commit
-rules.
-
 ## Rules
 
 - Commit and push without asking. Never force-push, and never change the
   repository's visibility, without asking.
-- The repository is private now and will be public later. Code, tests,
-  fixtures, documentation and commit messages contain no client or prospect
-  names, no real item data and no personal details. Test data is invented.
+- The repository is public. Code, tests, fixtures, documentation and commit
+  messages contain no client or prospect names, no real item data, no
+  personal details and no paths into private repositories. Test data is
+  invented.
 - No fallbacks and no default values. A missing or invalid setting, file or
   argument is an error that says what is wrong; nothing is guessed or
-  repaired silently.
+  repaired silently. A figure that is a matter of the user's judgment goes
+  in the rules file, not in the code.
+- macOS and Linux only. No Windows-specific code.
 - `internal/runner` is the only package that calls the `claude` executable.
 - The frontend is plain HTML and JavaScript. No npm dependencies in the
   repository; xterm.js is vendored.
@@ -42,9 +35,9 @@ rules.
 
 ## The running copy
 
-A copy serves the real items, started with the command in "Resume here".
-After a change that should go live: `make build`, stop that process
-(`pgrep -f "khodam serve"`), start it again with the same command. Background
+A copy may be serving real items. After a change that should go live:
+`make build`, stop that process (`pgrep -f "khodam serve"`), start it again
+with the same command (`ps -o command= -p <pid>` before stopping it). Background
 sessions keep running across the restart; the page's terminal drops and
 reconnects. If you are the worker shown in that page, your own session is
 not affected.

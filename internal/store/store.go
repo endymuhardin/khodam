@@ -31,9 +31,6 @@ const (
 	WeightLight = "light"
 )
 
-// Values an item can serve, in the order shown to the user.
-var Values = []string{"paid-delivery", "unpaid-pursuit", "obligation", "own-product", "capacity-building", "personal"}
-
 var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,79}$`)
 var datePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
@@ -109,17 +106,6 @@ type Item struct {
 	Updated   string   `json:"updated"`
 }
 
-// Load is what the item adds to the weighted load when it is active.
-func (it Item) Load() int {
-	if it.Kind == KindSystem || it.State != StateActive {
-		return 0
-	}
-	if it.Weight == WeightHeavy {
-		return 2
-	}
-	return 1
-}
-
 func contains(list []string, v string) bool {
 	for _, x := range list {
 		if x == v {
@@ -129,8 +115,9 @@ func contains(list []string, v string) bool {
 	return false
 }
 
-// Validate reports the first thing wrong with an item.
-func (it Item) Validate() error {
+// Validate reports the first thing wrong with an item. values are the
+// values an item may serve.
+func (it Item) Validate(values []string) error {
 	if !idPattern.MatchString(it.ID) {
 		return fmt.Errorf("invalid id %q: lowercase letters, digits, dots and hyphens", it.ID)
 	}
@@ -143,8 +130,8 @@ func (it Item) Validate() error {
 	if !contains([]string{StateActive, StateWaiting, StateParked, StateClosed}, it.State) {
 		return fmt.Errorf("invalid state %q", it.State)
 	}
-	if !contains(Values, it.Value) {
-		return fmt.Errorf("invalid value %q: one of %s", it.Value, strings.Join(Values, ", "))
+	if !contains(values, it.Value) {
+		return fmt.Errorf("invalid value %q: one of %s", it.Value, strings.Join(values, ", "))
 	}
 	if it.Kind == KindItem && it.Weight != WeightHeavy && it.Weight != WeightLight {
 		return fmt.Errorf("invalid weight %q: heavy or light", it.Weight)
@@ -218,6 +205,8 @@ type Flags struct {
 
 type Store struct {
 	Dir string
+	// Values are the values an item may serve.
+	Values []string
 }
 
 func (s Store) itemsDir() string { return filepath.Join(s.Dir, "items") }
@@ -252,7 +241,7 @@ func (s Store) Items() ([]Item, []string) {
 	var items []Item
 	var problems []string
 	for _, p := range paths {
-		it, err := readItem(p)
+		it, err := readItem(p, s.Values)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			continue
@@ -262,7 +251,7 @@ func (s Store) Items() ([]Item, []string) {
 	return items, problems
 }
 
-func readItem(path string) (Item, error) {
+func readItem(path string, values []string) (Item, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Item{}, err
@@ -276,7 +265,7 @@ func readItem(path string) (Item, error) {
 	if it.ID+".json" != filepath.Base(path) {
 		return Item{}, fmt.Errorf("id %q does not match the file name", it.ID)
 	}
-	if err := it.Validate(); err != nil {
+	if err := it.Validate(values); err != nil {
 		return Item{}, err
 	}
 	return it, nil
@@ -287,7 +276,7 @@ func (s Store) Item(id string) (Item, error) {
 	if !idPattern.MatchString(id) {
 		return Item{}, fmt.Errorf("invalid id %q", id)
 	}
-	return readItem(filepath.Join(s.itemsDir(), id+".json"))
+	return readItem(filepath.Join(s.itemsDir(), id+".json"), s.Values)
 }
 
 // Exists reports whether an item file with this id is present.
@@ -298,7 +287,7 @@ func (s Store) Exists(id string) bool {
 
 // Save validates and writes an item.
 func (s Store) Save(it Item) error {
-	if err := it.Validate(); err != nil {
+	if err := it.Validate(s.Values); err != nil {
 		return fmt.Errorf("item %q: %w", it.ID, err)
 	}
 	data, err := json.MarshalIndent(it, "", "  ")

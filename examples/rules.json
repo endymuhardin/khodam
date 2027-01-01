@@ -1,0 +1,9 @@
+{
+  "loadLimit": 8,
+  "loadHigh": 5,
+  "weights": { "heavy": 2, "light": 1 },
+  "lateHour": 22,
+  "lateRun": 3,
+  "fadeAfter": ["4h", "24h", "72h"],
+  "values": ["paid-delivery", "unpaid-pursuit", "obligation", "own-product", "capacity-building", "personal"]
+}

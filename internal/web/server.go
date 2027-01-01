@@ -23,8 +23,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/creack/pty"
 
-	"khodam/internal/harness"
-	"khodam/internal/runner"
+	"github.com/endymuhardin/khodam/internal/harness"
+	"github.com/endymuhardin/khodam/internal/runner"
 )
 
 //go:embed static

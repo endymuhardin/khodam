@@ -13,17 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"khodam/internal/runner"
-	"khodam/internal/store"
-)
-
-const (
-	// LoadLimit is the weighted load at which the load flag is raised.
-	LoadLimit = 8
-	// CutoffHour is the hour after which an evening counts as late.
-	CutoffHour = 22
-	// LateRun is the number of consecutive late evenings that raises a flag.
-	LateRun = 3
+	"github.com/endymuhardin/khodam/internal/runner"
+	"github.com/endymuhardin/khodam/internal/store"
 )
 
 // ReasonRequired is returned when an action is a trade-off and no reason was
@@ -52,6 +43,7 @@ type Harness struct {
 	// CoordinatorRepo is the repository the coordinator session lives in,
 	// relative to the workspace.
 	CoordinatorRepo string
+	Rules           Rules
 	Now             func() time.Time
 
 	mu       sync.Mutex
@@ -70,7 +62,7 @@ const coordinatorTask = "coordinator"
 const probeTask = "usage-probe"
 
 // The probe's texts start with the relay prefix so that they never count as
-// Endy's own input.
+// the user's own input.
 const (
 	probeInstruction = runner.RelayPrefix + "this session only measures the plan usage for the khodam harness. " +
 		"Reply with the single word ok to every message. Use no tools."
@@ -240,20 +232,24 @@ type Deadline struct {
 }
 
 type Board struct {
-	Now             string             `json:"now"`
-	CoordinatorName string             `json:"coordinatorName"`
-	Coordinator     *Worker            `json:"coordinator"`
-	Items           []Row              `json:"items"`
-	Untracked       []Worker           `json:"untracked"`
-	Load            int                `json:"load"`
-	Limit           int                `json:"limit"`
-	NextDeadline    *Deadline          `json:"nextDeadline"`
-	Deadlines       []Deadline         `json:"deadlines"`
-	Filed           []store.Filing     `json:"filed"`
-	Flags           []Flag             `json:"flags"`
-	Problems        []string           `json:"problems"`
-	Values          []string           `json:"values"`
-	PlanLengths     []store.PlanLength `json:"planLengths"`
+	Now             string   `json:"now"`
+	CoordinatorName string   `json:"coordinatorName"`
+	Coordinator     *Worker  `json:"coordinator"`
+	Items           []Row    `json:"items"`
+	Untracked       []Worker `json:"untracked"`
+	Load            int      `json:"load"`
+	Limit           int      `json:"limit"`
+	// High is the load from which the page shows the load as getting high.
+	High int `json:"high"`
+	// Weights is what an active item of each weight adds to the load.
+	Weights      map[string]int     `json:"weights"`
+	NextDeadline *Deadline          `json:"nextDeadline"`
+	Deadlines    []Deadline         `json:"deadlines"`
+	Filed        []store.Filing     `json:"filed"`
+	Flags        []Flag             `json:"flags"`
+	Problems     []string           `json:"problems"`
+	Values       []string           `json:"values"`
+	PlanLengths  []store.PlanLength `json:"planLengths"`
 	// Usage is the Claude plan usage last reported by a session, nil when
 	// none has reported yet.
 	Usage *runner.Usage `json:"usage"`
@@ -307,27 +303,6 @@ func daysBetween(from, to time.Time) int {
 	return int(b.Sub(a).Hours() / 24)
 }
 
-func fadeFor(idle time.Duration) int {
-	switch {
-	case idle >= 72*time.Hour:
-		return 3
-	case idle >= 24*time.Hour:
-		return 2
-	case idle >= 4*time.Hour:
-		return 1
-	}
-	return 0
-}
-
-// TotalLoad is the weighted load of the active items.
-func TotalLoad(items []store.Item) int {
-	total := 0
-	for _, it := range items {
-		total += it.Load()
-	}
-	return total
-}
-
 // Board assembles everything the page shows.
 func (h *Harness) Board(ctx context.Context) (Board, error) {
 	now := h.Now()
@@ -336,9 +311,10 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 	if err != nil {
 		return Board{}, err
 	}
-	b := Board{Now: now.Format(time.RFC3339), CoordinatorName: h.CoordinatorName(), Limit: LoadLimit,
-		Items: []Row{}, Untracked: []Worker{}, Deadlines: []Deadline{}, Filed: []store.Filing{}, Flags: []Flag{},
-		Problems: problems, Values: store.Values, PlanLengths: store.PlanLengths, Load: TotalLoad(items)}
+	b := Board{Now: now.Format(time.RFC3339), CoordinatorName: h.CoordinatorName(), Limit: h.Rules.LoadLimit, High: h.Rules.LoadHigh,
+		Weights: map[string]int{store.WeightHeavy: h.Rules.HeavyLoad, store.WeightLight: h.Rules.LightLoad},
+		Items:   []Row{}, Untracked: []Worker{}, Deadlines: []Deadline{}, Filed: []store.Filing{}, Flags: []Flag{},
+		Problems: problems, Values: h.Rules.Values, PlanLengths: store.PlanLengths, Load: h.Rules.TotalLoad(items)}
 	if b.Problems == nil {
 		b.Problems = []string{}
 	}
@@ -371,7 +347,7 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 			}
 			continue
 		}
-		row := Row{Item: it, Name: Name(it), Load: it.Load()}
+		row := Row{Item: it, Name: Name(it), Load: h.Rules.Load(it)}
 		if s, ok := sessionFor(it, sessions); ok {
 			claimed[s.SessionID] = true
 			row.Worker = toWorker(s)
@@ -379,7 +355,7 @@ func (h *Harness) Board(ctx context.Context) (Board, error) {
 				row.NeedsYou = s.State == "blocked" || s.Status == "waiting"
 				if act, err := h.Runner.Activity(s.SessionID); err == nil && !act.LastInput.IsZero() {
 					row.LastInput = act.LastInput.Format(time.RFC3339)
-					row.Fade = fadeFor(now.Sub(act.LastInput))
+					row.Fade = h.Rules.fadeFor(now.Sub(act.LastInput))
 				}
 			}
 		}
@@ -457,7 +433,7 @@ func (h *Harness) lateDays(now time.Time) (map[string]bool, error) {
 	if h.late != nil && now.Sub(h.lateAt) < 5*time.Minute {
 		return h.late, h.lateErr
 	}
-	late, err := h.Runner.LateDays(now.AddDate(0, 0, -14), CutoffHour, now.Location())
+	late, err := h.Runner.LateDays(now.AddDate(0, 0, -lateWindow), h.Rules.LateHour, now.Location())
 	if late == nil {
 		late = map[string]bool{}
 	}
@@ -487,7 +463,7 @@ func (h *Harness) flags(load int, now time.Time) ([]Flag, error) {
 		return nil, err
 	}
 	var flags []Flag
-	if load < LoadLimit && state.LoadDismissed {
+	if load < h.Rules.LoadLimit && state.LoadDismissed {
 		// The load dropped below the limit: the flag may be raised again.
 		state.LoadDismissed = false
 		if err := h.Store.SaveFlags(state); err != nil {
@@ -497,15 +473,15 @@ func (h *Harness) flags(load int, now time.Time) ([]Flag, error) {
 			return nil, err
 		}
 	}
-	if load >= LoadLimit && !state.LoadDismissed {
-		flags = append(flags, Flag{ID: "load", Text: fmt.Sprintf("Load is %d of %d. Too many heavy items at once is what leads to late evenings.", load, LoadLimit)})
+	if load >= h.Rules.LoadLimit && !state.LoadDismissed {
+		flags = append(flags, Flag{ID: "load", Text: fmt.Sprintf("Load is %d of %d. Too many heavy items at once is what leads to late evenings.", load, h.Rules.LoadLimit)})
 	}
 	late, err := h.lateDays(now)
 	if err != nil {
 		return flags, err
 	}
-	if first, n := lateRun(late, now); n >= LateRun && state.EveningRunDismissed != first {
-		flags = append(flags, Flag{ID: "evenings", Text: fmt.Sprintf("%d evenings in a row past %d:00, since %s.", n, CutoffHour, first)})
+	if first, n := lateRun(late, now); n >= h.Rules.LateRun && state.EveningRunDismissed != first {
+		flags = append(flags, Flag{ID: "evenings", Text: fmt.Sprintf("%d evenings in a row past %d:00, since %s.", n, h.Rules.LateHour, first)})
 	}
 	return flags, nil
 }
@@ -526,7 +502,7 @@ func (h *Harness) DismissFlag(id string) error {
 			return err
 		}
 		first, n := lateRun(late, now)
-		if n < LateRun {
+		if n < h.Rules.LateRun {
 			return errors.New("there is no run of late evenings to dismiss")
 		}
 		state.EveningRunDismissed = first
@@ -552,7 +528,7 @@ func (h *Harness) prioritise(it store.Item, action, reason string, before, after
 
 func (h *Harness) currentLoad() int {
 	items, _ := h.Store.Items()
-	return TotalLoad(items)
+	return h.Rules.TotalLoad(items)
 }
 
 var slugUnsafe = regexp.MustCompile(`[^a-z0-9.]+`)
@@ -616,7 +592,7 @@ func (h *Harness) Create(ctx context.Context, n NewItem) (store.Item, error) {
 	if it.State == store.StateWaiting {
 		it.Waiting = &store.Waiting{On: strings.TrimSpace(n.WaitingOn), Since: h.Now().Format("2006-01-02")}
 	}
-	if err := it.Validate(); err != nil {
+	if err := it.Validate(h.Rules.Values); err != nil {
 		return it, err
 	}
 	if h.Store.Exists(it.ID) {
@@ -632,10 +608,10 @@ func (h *Harness) Create(ctx context.Context, n NewItem) (store.Item, error) {
 		return it, errors.New("a worker is started only for an active item that has a repository and task")
 	}
 	before := h.currentLoad()
-	after := before + it.Load()
+	after := before + h.Rules.Load(it)
 	reason := strings.TrimSpace(n.Reason)
-	if it.Load() > 0 && after >= LoadLimit && reason == "" {
-		return it, ReasonRequired{fmt.Sprintf("Starting this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	if h.Rules.Load(it) > 0 && after >= h.Rules.LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Starting this brings the load to %d of %d. What is being traded off, and why?", after, h.Rules.LoadLimit)}
 	}
 	if n.Instruction != "" {
 		s, err := h.Runner.Start(ctx, it.Repo, it.Task, n.Instruction)
@@ -651,7 +627,7 @@ func (h *Harness) Create(ctx context.Context, n NewItem) (store.Item, error) {
 	if err := h.record(it, "created", it.State, reason); err != nil {
 		return it, err
 	}
-	if it.Load() > 0 {
+	if h.Rules.Load(it) > 0 {
 		if err := h.prioritise(it, "activated", reason, before, after); err != nil {
 			return it, err
 		}
@@ -774,9 +750,9 @@ func (h *Harness) Activate(ctx context.Context, id, reason string) (store.Item, 
 	reason = strings.TrimSpace(reason)
 	before := h.currentLoad()
 	it.State, it.Waiting, it.Updated = store.StateActive, nil, h.stamp()
-	after := before + it.Load()
-	if it.Load() > 0 && after >= LoadLimit && reason == "" {
-		return it, ReasonRequired{fmt.Sprintf("Activating this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	after := before + h.Rules.Load(it)
+	if h.Rules.Load(it) > 0 && after >= h.Rules.LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Activating this brings the load to %d of %d. What is being traded off, and why?", after, h.Rules.LoadLimit)}
 	}
 	if err := h.Store.Save(it); err != nil {
 		return it, err
@@ -846,7 +822,7 @@ func (h *Harness) Park(ctx context.Context, id, reason string) (store.Item, erro
 	if err := h.record(it, "parked", "", reason); err != nil {
 		return it, err
 	}
-	if err := h.prioritise(it, "parked", reason, before, before-store.Item{Kind: it.Kind, State: store.StateActive, Weight: it.Weight}.Load()); err != nil {
+	if err := h.prioritise(it, "parked", reason, before, before-h.Rules.Load(store.Item{Kind: it.Kind, State: store.StateActive, Weight: it.Weight})); err != nil {
 		return it, err
 	}
 	_, err = h.Store.Commit("park " + it.ID)
@@ -1056,14 +1032,14 @@ func (h *Harness) Edit(id string, c Changes) (store.Item, error) {
 		return it, errors.New("nothing changes: the item already has these values")
 	}
 	it.Updated = h.stamp()
-	if err := it.Validate(); err != nil {
+	if err := it.Validate(h.Rules.Values); err != nil {
 		return it, err
 	}
 	reason := strings.TrimSpace(c.Reason)
 	before := h.currentLoad()
-	after := before - old.Load() + it.Load()
-	if after > before && after >= LoadLimit && reason == "" {
-		return it, ReasonRequired{fmt.Sprintf("This change brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	after := before - h.Rules.Load(old) + h.Rules.Load(it)
+	if after > before && after >= h.Rules.LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("This change brings the load to %d of %d. What is being traded off, and why?", after, h.Rules.LoadLimit)}
 	}
 	if err := h.Store.Save(it); err != nil {
 		return it, err
@@ -1113,17 +1089,17 @@ func (h *Harness) Adopt(ctx context.Context, sessionID string, n NewItem) (store
 		it.Repo, it.Task = repo, n.Task
 		it.ID = Slug(runner.WorkerName(repo, n.Task))
 	}
-	if err := it.Validate(); err != nil {
+	if err := it.Validate(h.Rules.Values); err != nil {
 		return it, err
 	}
 	if h.Store.Exists(it.ID) {
 		return it, fmt.Errorf("an item with id %q already exists", it.ID)
 	}
 	before := h.currentLoad()
-	after := before + it.Load()
+	after := before + h.Rules.Load(it)
 	reason := strings.TrimSpace(n.Reason)
-	if after >= LoadLimit && reason == "" {
-		return it, ReasonRequired{fmt.Sprintf("Adopting this brings the load to %d of %d. What is being traded off, and why?", after, LoadLimit)}
+	if after >= h.Rules.LoadLimit && reason == "" {
+		return it, ReasonRequired{fmt.Sprintf("Adopting this brings the load to %d of %d. What is being traded off, and why?", after, h.Rules.LoadLimit)}
 	}
 	if err := h.Store.Save(it); err != nil {
 		return it, err

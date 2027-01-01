@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"khodam/internal/harness"
-	"khodam/internal/runner"
-	"khodam/internal/store"
-	"khodam/internal/web"
+	"github.com/endymuhardin/khodam/internal/harness"
+	"github.com/endymuhardin/khodam/internal/runner"
+	"github.com/endymuhardin/khodam/internal/store"
+	"github.com/endymuhardin/khodam/internal/web"
 )
 
 func existingDir(name, value string) (string, error) {
@@ -45,6 +45,7 @@ func serve(args []string) error {
 	usageProbe := fs.String("usage-probe", "", "how often a small session takes a one-word turn to refresh the plan usage, e.g. 10m, or off (required)")
 	coordinatorRepo := fs.String("coordinator-repo", "", "repository the coordinator session lives in, relative to the workspace (required)")
 	coordinatorFile := fs.String("coordinator-instructions", "", "file with the coordinator's instructions (required)")
+	rulesFile := fs.String("rules", "", "file with the load limit, weights, late hour, fade times and item values (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,6 +119,13 @@ func serve(args []string) error {
 	if _, err := os.Stat(instructions); err != nil {
 		return fmt.Errorf("-coordinator-instructions: %w", err)
 	}
+	if *rulesFile == "" {
+		return errors.New("-rules is required")
+	}
+	rules, err := harness.ReadRules(*rulesFile)
+	if err != nil {
+		return fmt.Errorf("-rules: %w", err)
+	}
 	bin, err := exec.LookPath("claude")
 	if err != nil {
 		return fmt.Errorf("claude executable not found in PATH: %w", err)
@@ -133,11 +141,11 @@ func serve(args []string) error {
 
 	claude := runner.Claude{Bin: bin, Workspace: workspaceDir, ProjectsDir: filepath.Join(home, ".claude", "projects"),
 		Self: self, UsageFile: usagePath}
-	st := store.Store{Dir: dataDir}
+	st := store.Store{Dir: dataDir, Values: rules.Values}
 	if err := st.Init(); err != nil {
 		return err
 	}
-	h := &harness.Harness{Store: st, Runner: claude, CoordinatorRepo: *coordinatorRepo, Now: time.Now}
+	h := &harness.Harness{Store: st, Runner: claude, CoordinatorRepo: *coordinatorRepo, Rules: rules, Now: time.Now}
 
 	server := web.Server{Harness: h, Claude: claude, UploadDir: uploadDir, UploadKeep: keep}
 	handler, err := server.Handler()
