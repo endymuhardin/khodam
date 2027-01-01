@@ -238,6 +238,17 @@ function workerText(worker) {
   return "idle, waiting for the next instruction";
 }
 
+// workerKind names the worker's condition for colouring; workerText says it in words.
+function workerKind(worker) {
+  if (!worker) return "none";
+  if (!worker.running) return "stopped";
+  if (worker.status === "waiting" || worker.state === "blocked") return "need";
+  if (worker.state === "working" || worker.status === "busy") return "working";
+  return "idle";
+}
+const WORKER_CLASS = { none: "dim", stopped: "dim", need: "need", working: "ok", idle: "ok" };
+const STATE_CLASS = { active: "ok", waiting: "wait", parked: "dim", closed: "dim" };
+
 function selection() {
   if (!board) return { kind: "none" };
   if (selected === "coordinator") return { kind: "coordinator", worker: board.coordinator, name: board.coordinatorName };
@@ -272,7 +283,7 @@ function listRow(key, name, opts) {
   r.title = name + (opts.draft ? " (draft: confirm weight and value)" : "");
   r.dataset.key = key;
   r.appendChild(el("span", "name", (opts.prefix || "") + name));
-  const meta = el("span", "meta" + (opts.bars ? " bars" : "") + (opts.metaDue ? " due" : ""), opts.meta || "");
+  const meta = el("span", "meta" + (opts.bars ? " bars" : "") + (opts.metaDue ? " due" : "") + (opts.metaWait ? " wait" : ""), opts.meta || "");
   if (opts.metaTitle) meta.title = opts.metaTitle;
   r.appendChild(meta);
   r.onclick = () => {
@@ -293,6 +304,7 @@ function itemRow(row, child) {
   if (row.waiting) {
     opts.meta = row.waitingDays + " d";
     opts.metaTitle = "days since last contact";
+    opts.metaWait = true;
   } else if (row.load > 0) {
     opts.meta = "▮".repeat(row.load);
     opts.bars = true;
@@ -304,10 +316,12 @@ function itemRow(row, child) {
     opts.metaTitle = "due " + row.due.date + " (" + row.due.hardness + ")";
     opts.metaDue = row.due.hardness === "hard" && row.dueDays <= NEAR_DUE_DAYS;
     opts.bars = false;
+    opts.metaWait = false;
   }
   if (child && row.state !== "active" && row.state !== "waiting") {
     // A member that is not being worked on says so; its system may be active.
     opts.meta = row.state;
+    opts.metaWait = false;
   }
   if (row.kind === "system") {
     opts.system = row.id;
@@ -339,7 +353,7 @@ function renderList() {
     // The count is of items; a system is a grouping, not an item of work.
     const count = board.items.filter((r) => r.kind !== "system" && section(r) === title).length;
     if (rows.length === 0 && title === "NEEDS YOU") continue;
-    const h = el("h2", "toggle", (collapsed[title] ? "▸ " : "") + title + " (" + count + ")");
+    const h = el("h2", "toggle sec-" + title.split(" ")[0].toLowerCase(), (collapsed[title] ? "▸ " : "") + title + " (" + count + ")");
     h.title = "Items in this state. A system is listed where its most active member is, or under Needs you when a member needs input.";
     h.onclick = () => { collapsed[title] = !collapsed[title]; renderList(); };
     list.appendChild(h);
@@ -408,7 +422,7 @@ function renderTop() {
       const sameDay = resets.toDateString() === now.toDateString();
       const when = (sameDay ? "" : resets.getDate() + " " + MONTHS[resets.getMonth()] + " ") +
         String(resets.getHours()).padStart(2, "0") + ":" + String(resets.getMinutes()).padStart(2, "0");
-      usage.appendChild(el("span", w.usedPercentage >= 90 ? "full" : w.usedPercentage >= 75 ? "high" : "", name + " " + Math.round(w.usedPercentage) + "%"));
+      usage.appendChild(el("span", w.usedPercentage >= 90 ? "full" : w.usedPercentage >= 75 ? "high" : "ok", name + " " + Math.round(w.usedPercentage) + "%"));
       usage.appendChild(el("span", "dim", " to " + when));
     });
     const reported = new Date(board.usage.reportedAt * 1000);
@@ -450,8 +464,8 @@ function showTerminal(show) {
   if (show) fit.fit();
 }
 
-function button(text, onclick) {
-  const b = el("button", "", text);
+function button(text, onclick, cls) {
+  const b = el("button", cls || "", text);
   b.onclick = onclick;
   return b;
 }
@@ -481,6 +495,7 @@ function renderCentre() {
   // here; attaching again would resume it.
   if (worker && endedHere === worker.id) worker.running = false;
   const live = worker && worker.running && worker.attachable;
+  $("bar").dataset.worker = sel.kind === "plan" ? "none" : workerKind(worker);
 
   if (live && lostConnection !== worker.id) {
     if (attachedId !== worker.id) attach(worker);
@@ -489,7 +504,7 @@ function renderCentre() {
     buttons.appendChild(button("Stop worker", () => {
       if (!window.confirm("Stop " + sel.name + "? Its conversation is kept and Resume continues it.")) return;
       act("Stop", () => post("/api/sessions/" + worker.id + "/stop"));
-    }));
+    }, "danger"));
     return;
   }
 
@@ -510,14 +525,14 @@ function renderCentre() {
 
   if (live) {
     setStatus("The view of " + sel.name + " closed while it is still running.", true);
-    buttons.appendChild(button("Reconnect", () => { lostConnection = null; refresh(); }));
+    buttons.appendChild(button("Reconnect", () => { lostConnection = null; refresh(); }, "primary"));
     note.appendChild(el("div", "dim", "The session is still running. Reconnect shows it again."));
     return;
   }
 
   if (worker && worker.attachable) {
     setStatus(sel.name + "  ·  " + workerText(worker));
-    buttons.appendChild(button("Resume", () => { lostConnection = null; attach(worker); showTerminal(true); setTimeout(refresh, 1500); }));
+    buttons.appendChild(button("Resume", () => { lostConnection = null; attach(worker); showTerminal(true); setTimeout(refresh, 1500); }, "primary"));
   } else if (worker) {
     setStatus(sel.name + "  ·  " + (worker.running ? "running in another terminal, not shown here" : "ended"));
   } else {
@@ -581,7 +596,7 @@ function renderCentre() {
     const error = el("div", "formError");
     error.id = "startError";
     form.appendChild(text);
-    form.appendChild(el("button", "", "Start worker"));
+    form.appendChild(el("button", "primary", "Start worker"));
     form.appendChild(error);
     form.onsubmit = async (e) => {
       e.preventDefault();
@@ -646,7 +661,7 @@ function renderPlan(note) {
   head.appendChild(el("th"));
   for (let i = 0; i < PLAN_MONTHS; i++) {
     const m = (first + i) % 12;
-    head.appendChild(el("th", "", MONTH_NAMES[m] + (i === 0 || m === 0 ? " " + String(Math.floor((first + i) / 12)).slice(2) : "")));
+    head.appendChild(el("th", i === 0 ? "now" : "", MONTH_NAMES[m] + (i === 0 || m === 0 ? " " + String(Math.floor((first + i) / 12)).slice(2) : "")));
   }
   table.appendChild(head);
   const sure = new Array(PLAN_MONTHS).fill(0), possible = new Array(PLAN_MONTHS).fill(0);
@@ -668,6 +683,7 @@ function renderPlan(note) {
     for (const r of rows) {
       const span = planSpan(r, first);
       const tr = el("tr", "placed");
+      tr.dataset.state = r.state;
       const name = el("td", "name", r.name);
       name.appendChild(el("span", "bars", "▮".repeat(weightOf(r))));
       name.title = r.name + ": " + r.state + ", " + r.weight + ", " + planText(r.plan);
@@ -698,7 +714,7 @@ function renderPlan(note) {
     note.appendChild(el("div", "dim", "No item is placed yet. Edit an item and give it an earliest start and a length."));
   } else {
     note.appendChild(table);
-    note.appendChild(el("div", "dim", "\nSolid: the shortest it takes. Lighter: up to the longest. ◆ hard due date, ◇ soft. An item that is not active starts no earlier than this month."));
+    note.appendChild(el("div", "dim", "\nSolid: the shortest it takes. Lighter: up to the longest. Green: active, violet: waiting, grey: parked. ◆ hard due date, ◇ soft. An item that is not active starts no earlier than this month."));
   }
   const rest = items.filter((r) => !r.plan);
   note.appendChild(el("h3", "", "NOT PLACED (" + rest.length + ")"));
@@ -725,7 +741,7 @@ function lines(rec, title, rows) {
   if (rows.length === 0) rec.appendChild(el("div", "dim", "—"));
   for (const r of rows) {
     const l = el("div", "line");
-    l.appendChild(el("span", "when", r.when));
+    l.appendChild(el("span", "when" + (r.whenCls ? " " + r.whenCls : ""), r.when));
     l.appendChild(el("span", "what" + (r.cls ? " " + r.cls : ""), r.what));
     if (r.undo) l.appendChild(r.undo);
     rec.appendChild(l);
@@ -738,7 +754,7 @@ function renderOverview(rec) {
     when: shortDate(d.date), what: d.name + " (" + d.hardness + ")", cls: d.hardness === "hard" ? "due" : "",
   })));
   const waiting = board.items.filter((r) => r.state === "waiting").sort((a, b) => b.waitingDays - a.waitingDays);
-  lines(rec, "WAITING ON OTHERS", waiting.map((r) => ({ when: r.waitingDays + " d", what: r.name + "  ·  " + r.waiting.on })));
+  lines(rec, "WAITING ON OTHERS", waiting.map((r) => ({ when: r.waitingDays + " d", whenCls: "wait", what: r.name + "  ·  " + r.waiting.on })));
   lines(rec, "FILED TODAY", board.filed.map((f) => {
     const undo = f.subject.startsWith("undo ") ? null : el("button", "undo", "↶");
     if (undo) {
@@ -750,6 +766,16 @@ function renderOverview(rec) {
     }
     return { when: clock(f.time), what: f.subject, undo };
   }));
+  rec.appendChild(el("h2", "", "COLOURS"));
+  const legend = el("div", "legend");
+  for (const [cls, text] of [
+    ["ok", "in progress, or room left"],
+    ["need", "needs you, or getting high"],
+    ["due", "hard date, limit, error, not undone"],
+    ["wait", "waiting on others"],
+    ["accent", "selected, now, main action"],
+    ["dim", "parked, ended"]]) legend.appendChild(el("span", cls, text));
+  rec.appendChild(legend);
 }
 
 function fieldsForm(spec, submitText, onSubmit, onCancel) {
@@ -793,7 +819,7 @@ function fieldsForm(spec, submitText, onSubmit, onCancel) {
     form.appendChild(input);
   }
   const actions = el("div", "actions");
-  actions.appendChild(el("button", "", submitText));
+  actions.appendChild(el("button", "primary", submitText));
   const cancel = el("button", "", "Cancel");
   cancel.type = "button";
   cancel.onclick = onCancel;
@@ -946,31 +972,31 @@ function renderRecord() {
   if (!row.derivedState && row.state === "active") {
     head.appendChild(button("Park", () => act("Park", () => postWithReason("/api/items/" + row.id + "/park", {}))));
   } else if (!row.derivedState) {
-    head.appendChild(button("Activate", () => act("Activate", () => postWithReason("/api/items/" + row.id + "/activate", {}))));
+    head.appendChild(button("Activate", () => act("Activate", () => postWithReason("/api/items/" + row.id + "/activate", {})), "to-active"));
   }
   if (!row.derivedState && row.state !== "waiting") {
     head.appendChild(button("Waiting", async () => {
       const on = await askReason("Who or what is " + sel.name + " waiting on?" +
         (row.worker && row.worker.running ? " Its worker is stopped; the conversation is kept." : ""));
       if (on !== null) act("Waiting", () => post("/api/items/" + row.id + "/wait", { on }));
-    }));
+    }, "to-waiting"));
   }
   head.appendChild(button("Close", async () => {
     const outcome = await askReason("Close " + sel.name + "? It leaves the board and is not reopened from here. What was the outcome?");
     if (outcome !== null) act("Close", () => post("/api/items/" + row.id + "/close", { outcome }));
-  }));
+  }, "danger"));
   if (row.draft) rec.appendChild(el("div", "draftNote", "Draft: weight, value and state were guessed. Edit corrects and confirms them."));
   if (editing) return renderEditForm(rec, row);
   const dl = el("dl");
   if (row.title !== row.name) field(dl, "Title", row.title);
-  field(dl, "State", row.state + (row.derivedState ? " (from its members)" : "") + (row.waiting ? ", on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)" : ""));
+  field(dl, "State", row.state + (row.derivedState ? " (from its members)" : "") + (row.waiting ? ", on " + row.waiting.on + " since " + shortDate(row.waiting.since) + " (" + row.waitingDays + " d)" : ""), STATE_CLASS[row.state]);
   field(dl, "Value", label(row.value));
   field(dl, "Weight", row.kind === "system" ? "load " + row.load + " (sum of its members)" : row.weight);
   field(dl, "Due", row.due ? shortDate(row.due.date) + " (" + row.due.hardness + ", " + row.dueDays + " d)" : "none", row.due && row.due.hardness === "hard" ? "due" : "");
   if (row.kind !== "system") field(dl, "Plan", planText(row.plan));
   if (row.system) field(dl, "System", row.system);
   if (row.repo) field(dl, "Repository", row.repo);
-  if (row.kind !== "system") field(dl, "Worker", workerText(row.worker));
+  if (row.kind !== "system") field(dl, "Worker", workerText(row.worker), WORKER_CLASS[workerKind(row.worker)]);
   rec.appendChild(dl);
   if (detail && detail.item.id === row.id) {
     if (detail.lastReply) {
@@ -978,7 +1004,7 @@ function renderRecord() {
       rec.appendChild(el("p", "", detail.lastReply.length > 700 ? detail.lastReply.slice(0, 700) + " …" : detail.lastReply));
     }
     lines(rec, "LOG", detail.log.slice().reverse().map((e) => ({
-      when: shortDate(e.time), what: e.type + (e.text ? ": " + e.text : "") + (e.reason ? " (reason: " + e.reason + ")" : ""),
+      when: shortDate(e.time), cls: "ev-" + e.type, what: e.type + (e.text ? ": " + e.text : "") + (e.reason ? " (reason: " + e.reason + ")" : ""),
     })));
   }
 }

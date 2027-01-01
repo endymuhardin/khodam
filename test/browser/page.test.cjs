@@ -694,6 +694,70 @@ test("waiting items show days waiting; filings can be undone from the overview",
   await expectText(page.locator("#list h2"), "PARKED (0)");
 });
 
+test("each colour carries one meaning", async (t) => {
+  const { page, api } = await start(t);
+  await api("/api/items", item("alpha", "long", "light", { instruction: "WORK on it" }));
+  await api("/api/items", item("group/beta", "reply", "light"));
+  await api("/api/items/beta-reply/wait", { on: "the supplier" });
+  const now = new Date();
+  const month = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
+  for (const id of ["alpha-long", "beta-reply"]) await api("/api/items/" + id + "/edit", { planEarliest: month, planLength: "weeks" });
+  await page.reload();
+
+  // The colour a token resolves to, and the one an element is drawn in.
+  const token = (name) => page.evaluate((n) => {
+    const probe = document.createElement("span");
+    probe.style.color = "var(" + n + ")";
+    document.body.appendChild(probe);
+    const colour = getComputedStyle(probe).color;
+    probe.remove();
+    return colour;
+  }, name);
+  const drawn = (locator, property, pseudo) => locator.first().evaluate((n, [p, ps]) => getComputedStyle(n, ps || undefined)[p], [property, pseudo]);
+  const [ok, need, due, wait, accent] = await Promise.all(["--ok", "--need", "--due", "--wait", "--accent"].map(token));
+  assert.equal(new Set([ok, need, due, wait, accent]).size, 5, "the tokens are distinct");
+
+  // Green: in progress. Violet: waiting on others.
+  await expectText(page.locator("#list h2"), "WAITING (1)");
+  assert.equal(await drawn(page.locator("#list h2", { hasText: "ACTIVE" }), "color"), ok);
+  assert.equal(await drawn(page.locator("#list h2", { hasText: "WAITING" }), "color"), wait);
+  assert.equal(await drawn(row(page, "beta:reply").locator(".meta"), "color"), wait);
+  assert.equal(await drawn(row(page, "alpha:long").locator(".name"), "color", "::before"), ok);
+
+  // Blue: the selection and the main action. Red: an action that is not undone.
+  await row(page, "alpha:long").click();
+  await expectText(page.locator("#status"), "alpha:long  ·  working");
+  assert.ok((await drawn(row(page, "alpha:long"), "boxShadow")).includes(accent), "the selected row is marked");
+  assert.equal(await page.locator("#bar").getAttribute("data-worker"), "working");
+  assert.equal(await drawn(page.locator("#status"), "color", "::before"), ok);
+  assert.equal(await drawn(page.locator("#barButtons button", { hasText: "Stop worker" }), "color"), due);
+  assert.equal(await drawn(page.locator("#record .itemHead button", { hasText: "Close" }), "color"), due);
+  assert.equal(await drawn(page.locator("#record .itemHead button", { hasText: "Waiting" }), "color"), wait);
+  await page.locator("#record .itemHead button", { hasText: "Edit" }).click();
+  assert.equal(await drawn(page.locator("form.fields button", { hasText: "Save" }), "backgroundColor"), accent);
+  await page.click("form.fields button:has-text('Cancel')");
+
+  // Amber: the worker asks.
+  await typeInTerminal(page, "/ask");
+  await page.locator("#bar[data-worker=need]").waitFor({ timeout: 8000 });
+  assert.equal(await drawn(page.locator("#status"), "color", "::before"), need);
+  assert.equal(await drawn(page.locator("#list h2", { hasText: "NEEDS YOU" }), "color"), need);
+
+  // The plan draws an item's months in the colour of its state.
+  await row(page, "Plan").click();
+  await page.locator("#plan").waitFor();
+  assert.equal(await drawn(page.locator("#plan tr.placed", { hasText: "alpha:long" }).locator("td.sure"), "backgroundColor"), ok);
+  assert.equal(await drawn(page.locator("#plan tr.placed", { hasText: "beta:reply" }).locator("td.sure"), "backgroundColor"), wait);
+  assert.equal(await drawn(page.locator("#plan th.now"), "color"), accent);
+  assert.equal(await page.locator("#record .legend span").count(), 6, "the overview names the colours");
+  if (process.env.KHODAM_SCREENSHOTS) {
+    await page.screenshot({ path: path.join(process.env.KHODAM_SCREENSHOTS, "plan.png") });
+    await row(page, "alpha:long").click();
+    await expectText(page.locator("#status"), "alpha:long");
+    await page.screenshot({ path: path.join(process.env.KHODAM_SCREENSHOTS, "item.png") });
+  }
+});
+
 test("Stop worker stops the session after confirmation", async (t) => {
   const { page, api } = await start(t);
   await api("/api/items", item("alpha", "long", "light", { instruction: "WORK on it" }));

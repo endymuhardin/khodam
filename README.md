@@ -66,6 +66,23 @@ Every setting is required; there are no defaults.
 - `-coordinator-instructions`: file the coordinator is told to read when it
   is first started.
 
+## Colours
+
+Each colour on the page has one meaning; the overview in the right pane
+lists them.
+
+- green: in progress (active item, running worker), or load and usage with
+  room left
+- amber: needs you (a worker's question, a draft), or load and usage
+  getting high
+- red: hard date, limit reached, error, or an action that is not undone
+  (Stop worker, Close)
+- violet: waiting on others
+- blue: the selected row, the current month, the main action of a form
+- grey: parked, ended, secondary
+
+In the plan an item's months are drawn in the colour of its state.
+
 ## Data
 
 ```
