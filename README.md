@@ -18,6 +18,25 @@ sessions across repositories.
 - A reason is asked for only on a trade-off: an activation that brings the
   load to the limit, or parking an item with a hard deadline.
 
+## Screenshots
+
+Taken by `make screenshots` against the test stand-in for `claude`, with
+invented items; the terminal therefore shows the stand-in's output where a
+Claude Code session would be.
+
+The coordinator selected, with the overview: deadlines, items waiting on
+others, what was filed today.
+
+![Overview](docs/screenshots/overview.png)
+
+A worker that waits on the user, with its item record.
+
+![Worker](docs/screenshots/worker.png)
+
+The plan across twelve months, with the load per month.
+
+![Plan](docs/screenshots/plan.png)
+
 ## Requirements
 
 - macOS or Linux. Windows is not supported: the terminal relay needs a
@@ -186,6 +205,26 @@ repository has no npm dependencies.
 - `internal/web/static/vendor` — xterm.js 6.0.0 and addon-fit 0.11.0, copied
   from the npm packages `@xterm/xterm` and `@xterm/addon-fit` (MIT)
 - `examples` — a rules file and coordinator instructions to start from
+
+## Roadmap
+
+Intentions, without dates.
+
+Planned:
+
+- Remote runner: workers on another machine, so that sessions keep running
+  when the laptop sleeps. Today `internal/runner` calls the local `claude`
+  and reads its transcripts from the local disk; that package is the only
+  place that has to learn to do both over SSH.
+- Linux: run the test suite and the checks against the real `claude` there.
+- Worker names: two repositories with the same folder name under different
+  parents give the same worker name for the same task.
+
+Not planned:
+
+- Windows (see Requirements).
+- Login, several users, or listening on anything but loopback.
+- A phone or chat channel; "needs you" is a state on the page.
 
 ## License
 
