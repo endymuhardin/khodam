@@ -308,6 +308,12 @@ func attach(id string) {
 			update(id, func(s *session) { s.Status, s.WaitingFor = "", "" })
 			fmt.Print("stopped\r\n")
 			return
+		case "/clear":
+			// The real client starts a new conversation under a new session
+			// id; the short id stays.
+			sessionID = id + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(6)
+			update(id, func(s *session) { s.SessionID = sessionID })
+			fmt.Print("cleared\r\n> ")
 		case "/ask":
 			update(id, func(s *session) { s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed" })
 			fmt.Print("Which one?\r\n> ")

@@ -268,11 +268,18 @@ func Name(it store.Item) string {
 }
 
 // sessionFor finds the session serving an item: by recorded session id, or
-// else the newest session carrying the worker's name.
+// else the newest session carrying the worker's name. /clear gives a
+// background session a new session id and leaves its short id, which is the
+// start of the id it was started with; such a session still serves the item.
 func sessionFor(it store.Item, sessions []runner.Session) (runner.Session, bool) {
 	if it.SessionID != "" {
 		for _, s := range sessions {
 			if s.SessionID == it.SessionID {
+				return s, true
+			}
+		}
+		for _, s := range sessions {
+			if s.Kind == "background" && s.ID != "" && strings.HasPrefix(it.SessionID, s.ID+"-") {
 				return s, true
 			}
 		}

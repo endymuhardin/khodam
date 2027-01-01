@@ -720,6 +720,31 @@ func TestItemDetailCarriesStateSinceAndTheNewestNotes(t *testing.T) {
 	}
 }
 
+func TestClearedSessionStillServesItsItem(t *testing.T) {
+	e := start(t, nil)
+	e.mustPost("/api/items", item("alpha", "chat", "light"))
+	before := find(rows(e.board(), "items"), "id", "alpha-chat")["worker"].(m)
+
+	conn, ctx := e.attach(before["id"].(string))
+	readUntil(t, ctx, conn, "FAKE SESSION alpha:chat")
+	conn.Write(ctx, websocket.MessageBinary, []byte("/clear\r"))
+	readUntil(t, ctx, conn, "cleared")
+	conn.Write(ctx, websocket.MessageBinary, []byte("after the clear\r"))
+	readUntil(t, ctx, conn, "You said: after the clear")
+
+	b := e.eventually("the session reports its new id", func(b m) bool {
+		w, ok := find(rows(b, "items"), "id", "alpha-chat")["worker"].(m)
+		return !ok || w["sessionId"] != before["sessionId"]
+	})
+	after, ok := find(rows(b, "items"), "id", "alpha-chat")["worker"].(m)
+	if !ok || after["id"] != before["id"] || after["running"] != true {
+		t.Fatalf("worker before /clear = %v, after = %v", before, after)
+	}
+	if n := len(rows(b, "untracked")); n != 0 {
+		t.Fatalf("the cleared session is listed as untracked: %v", b["untracked"])
+	}
+}
+
 func TestSessionStartedByHandIsUntrackedUntilAdopted(t *testing.T) {
 	e := start(t, nil)
 	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "side quest", "look around")
