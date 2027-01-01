@@ -388,7 +388,7 @@ function renderList() {
 
 function renderTop() {
   const load = $("load");
-  load.className = board.load >= board.limit ? "full" : board.load >= 5 ? "stretch" : "calm";
+  load.className = board.load >= board.limit ? "full" : board.load >= board.high ? "stretch" : "calm";
   load.replaceChildren(document.createTextNode("Load " + board.load + "/" + board.limit + " "));
   const bars = el("span", "bars", "▮".repeat(Math.min(board.load, board.limit)));
   bars.appendChild(el("span", "empty", "▮".repeat(Math.max(0, board.limit - board.load))));
@@ -665,7 +665,7 @@ function renderPlan(note) {
   }
   table.appendChild(head);
   const sure = new Array(PLAN_MONTHS).fill(0), possible = new Array(PLAN_MONTHS).fill(0);
-  const weightOf = (r) => (r.weight === "heavy" ? 2 : 1);
+  const weightOf = (r) => board.weights[r.weight];
   const dueMark = (td, r, i) => {
     if (!r.due || monthNumber(r.due.date) - first !== i) return;
     td.appendChild(el("span", r.due.hardness === "hard" ? "due" : "", r.due.hardness === "hard" ? "◆" : "◇"));

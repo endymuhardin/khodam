@@ -30,7 +30,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	binDir = dir
-	for out, pkg := range map[string]string{"khodam": "khodam/cmd/khodam", "claude": "khodam/test/fakeclaude"} {
+	for out, pkg := range map[string]string{"khodam": "github.com/endymuhardin/khodam/cmd/khodam", "claude": "github.com/endymuhardin/khodam/test/fakeclaude"} {
 		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, out), pkg)
 		if msg, err := cmd.CombinedOutput(); err != nil {
 			panic(fmt.Sprintf("build %s: %v\n%s", pkg, err, msg))
@@ -53,6 +53,8 @@ type env struct {
 	// may change them.
 	uploadsKeep string
 	usageProbe  string
+	// rules is the content of the rules file; prepare may change it.
+	rules string
 }
 
 func run(t *testing.T, dir string, name string, args ...string) string {
@@ -82,7 +84,7 @@ func gitRepo(t *testing.T, dir string) {
 func start(t *testing.T, prepare func(e *env)) *env {
 	t.Helper()
 	root := t.TempDir()
-	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home"), uploadsKeep: "1h", usageProbe: "off"}
+	e := &env{t: t, root: root, workspace: filepath.Join(root, "ws"), home: filepath.Join(root, "home"), uploadsKeep: "1h", usageProbe: "off", rules: exampleRules(t)}
 	e.data = filepath.Join(e.workspace, "notes", "board")
 	gitRepo(t, filepath.Join(e.workspace, "notes"))
 	gitRepo(t, filepath.Join(e.workspace, "alpha"))
@@ -100,6 +102,8 @@ func start(t *testing.T, prepare func(e *env)) *env {
 		prepare(e)
 	}
 
+	rulesFile := filepath.Join(root, "rules.json")
+	os.WriteFile(rulesFile, []byte(e.rules), 0o644)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +116,7 @@ func start(t *testing.T, prepare func(e *env)) *env {
 
 	var log bytes.Buffer
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
-		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-usage-probe", e.usageProbe, "-coordinator-repo", "notes", "-coordinator-instructions", instructions)
+		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-usage-probe", e.usageProbe, "-coordinator-repo", "notes", "-coordinator-instructions", instructions, "-rules", rulesFile)
 	cmd.Env = e.environ
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -458,7 +462,7 @@ func TestUsageProbeTakesASmallTurnAtIntervals(t *testing.T) {
 	if !strings.Contains(e.transcripts(), "From the coordinator: this session only measures the plan usage") {
 		t.Fatalf("the probe was not started with its instruction:\n%s", e.transcripts())
 	}
-	// It is the server's own session: not on the board, and not Endy's input.
+	// It is the server's own session: not on the board, and not the user's input.
 	b := e.board()
 	if len(rows(b, "untracked")) != 0 || len(rows(b, "items")) != 0 || len(rows(b, "flags")) != 0 {
 		t.Fatalf("the probe shows on the board: %v", b)
@@ -1337,8 +1341,9 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	gitRepo(t, filepath.Join(root, "ws", "notes"))
 	os.MkdirAll(filepath.Join(root, "up"), 0o755)
 	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(root, "rules.json"), []byte(exampleRules(t)), 0o644)
 	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
-		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-usage-probe": "off", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md")}
+		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-usage-probe": "off", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md"), "-rules": filepath.Join(root, "rules.json")}
 	try := func(change func(map[string]string)) string {
 		args := []string{"serve"}
 		set := map[string]string{}
@@ -1384,5 +1389,112 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	}
 	if out := try(func(s map[string]string) { s["-coordinator-repo"] = "missing" }); !strings.Contains(out, "is not a git repository under the workspace") {
 		t.Errorf("missing coordinator repository: %q", out)
+	}
+}
+
+// exampleRules is the rules file the repository ships as an example.
+func exampleRules(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "rules.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestTheRulesFileSetsLimitWeightsFadeAndValues(t *testing.T) {
+	e := start(t, func(e *env) {
+		e.rules = `{"loadLimit": 4, "loadHigh": 2, "weights": {"heavy": 3, "light": 1}, "lateHour": 21, "lateRun": 2,
+			"fadeAfter": ["1h", "2h", "100h"], "values": ["billable", "own"]}`
+	})
+	b := e.board()
+	if b["limit"].(float64) != 4 || b["high"].(float64) != 2 || fmt.Sprint(b["weights"]) != "map[heavy:3 light:1]" || fmt.Sprint(b["values"]) != "[billable own]" {
+		t.Fatalf("board does not carry the rules: %v %v %v %v", b["limit"], b["high"], b["weights"], b["values"])
+	}
+	if code, v := e.post("/api/items", item("alpha", "a", "heavy")); code != 422 || !strings.Contains(fmt.Sprint(v), "invalid value \"own-product\": one of billable, own") {
+		t.Fatalf("a value outside the rules: %d %v", code, v)
+	}
+	e.mustPost("/api/items", with(item("alpha", "big", "heavy"), m{"value": "billable", "instruction": "OLD3D look at it"}))
+	b = e.board()
+	// Three days idle is past the second fade time and short of the third.
+	if r := find(rows(b, "items"), "id", "alpha-big"); b["load"].(float64) != 3 || r["load"].(float64) != 3 || r["fade"].(float64) != 2 {
+		t.Fatalf("load %v, row %v", b["load"], r)
+	}
+	code, v := e.post("/api/items", with(item("alpha", "small", "light"), m{"value": "own"}))
+	if code != 409 || !strings.Contains(fmt.Sprint(v["reasonRequired"]), "load to 4 of 4") {
+		t.Fatalf("reaching the limit of the rules without a reason: %d %v", code, v)
+	}
+}
+
+func TestAnIncompleteOrInvalidRulesFileStopsTheStart(t *testing.T) {
+	root := t.TempDir()
+	gitRepo(t, filepath.Join(root, "ws", "notes"))
+	os.MkdirAll(filepath.Join(root, "up"), 0o755)
+	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
+	rulesFile := filepath.Join(root, "rules.json")
+	try := func(rules string) string {
+		os.WriteFile(rulesFile, []byte(rules), 0o644)
+		cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", "127.0.0.1:0", "-workspace", filepath.Join(root, "ws"),
+			"-data", filepath.Join(root, "ws", "notes"), "-uploads", filepath.Join(root, "up"), "-uploads-keep", "1h",
+			"-usage", filepath.Join(root, "usage.json"), "-usage-probe", "off", "-coordinator-repo", "notes",
+			"-coordinator-instructions", filepath.Join(root, "c.md"), "-rules", rulesFile)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		done := make(chan []byte, 1)
+		go func() { out, _ := cmd.CombinedOutput(); done <- out }()
+		select {
+		case out := <-done:
+			return string(out)
+		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			return "STARTED"
+		}
+	}
+	var full map[string]any
+	if err := json.Unmarshal([]byte(exampleRules(t)), &full); err != nil {
+		t.Fatal(err)
+	}
+	change := func(key string, value any) string {
+		rules := map[string]any{}
+		for k, v := range full {
+			rules[k] = v
+		}
+		if value == nil {
+			delete(rules, key)
+		} else {
+			rules[key] = value
+		}
+		data, _ := json.Marshal(rules)
+		return string(data)
+	}
+	for key := range full {
+		if out := try(change(key, nil)); !strings.Contains(out, "-rules: ") || !strings.Contains(out, key) || !strings.Contains(out, "required") {
+			t.Errorf("without %s: %q", key, out)
+		}
+	}
+	for _, c := range []struct {
+		key   string
+		value any
+		want  string
+	}{
+		{"colour", "red", "unknown field"},
+		{"weights", m{"heavy": 2}, "weights.heavy and weights.light are required"},
+		{"weights", m{"heavy": 1, "light": 1}, "heavy more than light"},
+		{"loadLimit", 1, "less than one heavy item"},
+		{"loadHigh", 8, "below loadLimit"},
+		{"lateHour", 24, "from 0 to 23"},
+		{"lateRun", 0, "from 1 to 14"},
+		{"fadeAfter", []string{"4h", "24h"}, "must hold 3 durations"},
+		{"fadeAfter", []string{"4h", "2h", "72h"}, "rising"},
+		{"fadeAfter", []string{"soon", "24h", "72h"}, "fadeAfter"},
+		{"values", []string{}, "at least one value"},
+		{"values", []string{"Paid Work"}, "invalid value"},
+		{"values", []string{"own", "own"}, "listed twice"},
+	} {
+		if out := try(change(c.key, c.value)); !strings.Contains(out, "-rules: ") || !strings.Contains(out, c.want) {
+			t.Errorf("%s = %v: %q", c.key, c.value, out)
+		}
+	}
+	if out := try(exampleRules(t)); out != "STARTED" {
+		t.Errorf("the example rules: %q", out)
 	}
 }

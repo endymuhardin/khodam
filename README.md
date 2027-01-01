@@ -11,12 +11,25 @@ sessions across repositories.
 - A coordinator session is started with the server and pinned on top. It
   files items and starts workers through the same server, using the
   `khodam` command.
-- The top bar shows the weighted load of the active items (heavy 2, light 1)
-  against a limit of 8, and the nearest hard deadline.
+- The top bar shows the weighted load of the active items against a limit,
+  and the nearest hard deadline.
 - Two flags are raised as a banner, each dismissed once: load at the limit,
-  and three consecutive evenings with input after 22:00.
+  and a run of consecutive evenings with input after a set hour.
 - A reason is asked for only on a trade-off: an activation that brings the
   load to the limit, or parking an item with a hard deadline.
+
+## Requirements
+
+- macOS or Linux. Windows is not supported: the terminal relay needs a
+  Unix pseudo-terminal. Linux builds; it has not been run there yet.
+- Go 1.26 to build, and git.
+- Claude Code with background sessions (`claude --bg`, `claude agents`,
+  `claude attach`), logged in, as `claude` in `PATH`. Developed against
+  2.1.358. `internal/runner` reads that program's output and transcript
+  files, so another version can break it.
+- The usage figures shown are those of a Claude subscription plan.
+- `make test-page` needs Node.js and Playwright among the global npm
+  packages.
 
 ## Run
 
@@ -25,7 +38,8 @@ make build
 ./khodam serve -listen 127.0.0.1:7070 -workspace ~/workspace \
   -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
   -uploads-keep 24h -usage /path/to/existing/dir/usage.json -usage-probe 10m \
-  -coordinator-repo <repo> -coordinator-instructions /path/to/file.md
+  -coordinator-repo <repo> -coordinator-instructions /path/to/file.md \
+  -rules /path/to/rules.json
 ```
 
 Every setting is required; there are no defaults.
@@ -64,7 +78,19 @@ Every setting is required; there are no defaults.
 - `-coordinator-repo`: repository, relative to the workspace, in which the
   coordinator session `<repo>:coordinator` runs.
 - `-coordinator-instructions`: file the coordinator is told to read when it
-  is first started.
+  is first started. `examples/coordinator.md` is a starting point.
+- `-rules`: JSON file with the figures the harness judges by, as in
+  `examples/rules.json`. Every field is required and an unknown field is an
+  error.
+  - `loadLimit`: the load at which the load flag is raised and a reason is
+    asked for. `loadHigh`: the load from which the page shows amber.
+  - `weights`: what an active `heavy` and `light` item add to the load.
+  - `lateHour`: input from this hour (0 to 23) makes an evening late.
+    `lateRun`: the number of consecutive late evenings that raises the flag.
+  - `fadeAfter`: three rising Go durations of idle time after which a
+    worker's row is shown fainter.
+  - `values`: what an item can serve, in the order shown. An item file
+    whose value is not listed is reported on the page and left out.
 
 ## Colours
 
@@ -159,4 +185,8 @@ repository has no npm dependencies.
 - `internal/web` — HTTP server, terminal relay, static page
 - `internal/web/static/vendor` — xterm.js 6.0.0 and addon-fit 0.11.0, copied
   from the npm packages `@xterm/xterm` and `@xterm/addon-fit` (MIT)
-- `internal/web/static/mock.html` — the layout mock the page was built from
+- `examples` — a rules file and coordinator instructions to start from
+
+## License
+
+MIT, see `LICENSE`.

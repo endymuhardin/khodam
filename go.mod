@@ -1,4 +1,4 @@
-module khodam
+module github.com/endymuhardin/khodam
 
 go 1.26.4
 

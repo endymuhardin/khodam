@@ -9,11 +9,11 @@ import (
 	"os"
 	"time"
 
-	"khodam/internal/runner"
+	"github.com/endymuhardin/khodam/internal/runner"
 )
 
 const usage = `usage:
-  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -usage-probe DURATION|off -coordinator-repo REPO
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -usage-probe DURATION|off -coordinator-repo REPO -coordinator-instructions FILE -rules FILE
   khodam -url http://127.0.0.1:PORT board
   khodam -url URL item show ID
   khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked
