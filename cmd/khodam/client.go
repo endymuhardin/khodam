@@ -200,10 +200,19 @@ func item(a api, args []string) error {
 		return fmt.Errorf("unknown item command %q", verb)
 	}
 	value := fs.String(field, "", "")
+	body := map[string]string{}
+	if verb == "start" {
+		// Starting the worker of a parked or waiting item activates it.
+		fs.StringVar(new(string), "reason", "", "")
+	}
 	if err := fs.Parse(args[2:]); err != nil {
 		return err
 	}
-	out, err := a.call("POST", "/api/items/"+url.PathEscape(id)+"/"+verb, map[string]string{field: *value})
+	body[field] = *value
+	if f := fs.Lookup("reason"); f != nil {
+		body["reason"] = f.Value.String()
+	}
+	out, err := a.call("POST", "/api/items/"+url.PathEscape(id)+"/"+verb, body)
 	if err != nil {
 		return err
 	}

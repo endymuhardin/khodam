@@ -28,6 +28,7 @@ type Runner interface {
 	List(ctx context.Context) ([]runner.Session, error)
 	Start(ctx context.Context, repo, task, instruction string) (runner.Session, error)
 	StartProbe(ctx context.Context, repo, task, instruction string) (runner.Session, error)
+	StartWithContext(ctx context.Context, repo, task, instruction, contextFile string) (runner.Session, error)
 	Stop(ctx context.Context, id string) error
 	Send(ctx context.Context, id, text string) error
 	Remove(ctx context.Context, id string) error
@@ -636,32 +637,64 @@ func (h *Harness) Create(ctx context.Context, n NewItem) (store.Item, error) {
 	return it, err
 }
 
-// StartWorker starts the worker of an existing active item.
-func (h *Harness) StartWorker(ctx context.Context, id, instruction string) (store.Item, error) {
+// Started is an item with the worker that was just started for it.
+type Started struct {
+	store.Item
+	Worker *Worker `json:"worker"`
+}
+
+// StartWorker starts the worker of an existing item. Starting a worker says
+// the item is being worked on, so a parked or waiting item is activated
+// first, under the rules of Activate. Nothing is changed when a reason is
+// required or the worker does not come up.
+func (h *Harness) StartWorker(ctx context.Context, id, instruction, reason string) (Started, error) {
 	it, err := h.Store.Item(id)
 	if err != nil {
-		return it, err
+		return Started{Item: it}, err
 	}
 	if it.Repo == "" {
-		return it, errors.New("this item has no repository and task, so it has no worker")
+		return Started{Item: it}, errors.New("this item has no repository and task, so it has no worker")
 	}
-	if it.State != store.StateActive {
-		return it, errors.New("activate the item before starting its worker")
+	if it.State == store.StateClosed {
+		return Started{Item: it}, errors.New("item is closed")
+	}
+	activate := it.State != store.StateActive
+	reason = strings.TrimSpace(reason)
+	before := h.currentLoad()
+	after := before
+	if activate {
+		it.State, it.Waiting = store.StateActive, nil
+		after = before + h.Rules.Load(it)
+		if h.Rules.Load(it) > 0 && after >= h.Rules.LoadLimit && reason == "" {
+			return Started{Item: it}, ReasonRequired{fmt.Sprintf("Activating this brings the load to %d of %d. What is being traded off, and why?", after, h.Rules.LoadLimit)}
+		}
 	}
 	s, err := h.Runner.Start(ctx, it.Repo, it.Task, instruction)
 	if err != nil {
-		return it, err
+		return Started{Item: it}, err
 	}
 	h.forgetSessions()
+	if s.Ended() {
+		return Started{Item: it}, fmt.Errorf("worker %s (%s) was started but is not running: state %q", s.Name, s.ID, s.State)
+	}
 	it.SessionID, it.Updated = s.SessionID, h.stamp()
+	started := Started{Item: it, Worker: toWorker(s)}
 	if err := h.Store.Save(it); err != nil {
-		return it, err
+		return started, err
+	}
+	if activate {
+		if err := h.record(it, "activated", "", reason); err != nil {
+			return started, err
+		}
+		if err := h.prioritise(it, "activated", reason, before, after); err != nil {
+			return started, err
+		}
 	}
 	if err := h.record(it, "worker-started", "", ""); err != nil {
-		return it, err
+		return started, err
 	}
 	_, err = h.Store.Commit("worker started for " + it.ID)
-	return it, err
+	return started, err
 }
 
 // Send relays an instruction to the running worker of an item.
@@ -1182,8 +1215,10 @@ func (h *Harness) Detail(ctx context.Context, id string) (Detail, error) {
 	return Detail{}, fmt.Errorf("no open item %q", id)
 }
 
-// EnsureCoordinator starts the coordinator session when none exists.
-func (h *Harness) EnsureCoordinator(ctx context.Context, instruction string) error {
+// EnsureCoordinator starts the coordinator session when none exists. The
+// session is given the text of the context file again after each clearing
+// or compaction of its conversation.
+func (h *Harness) EnsureCoordinator(ctx context.Context, instruction, contextFile string) error {
 	sessions, err := h.Sessions(ctx)
 	if err != nil {
 		return err
@@ -1193,7 +1228,7 @@ func (h *Harness) EnsureCoordinator(ctx context.Context, instruction string) err
 			return nil
 		}
 	}
-	_, err = h.Runner.Start(ctx, h.CoordinatorRepo, coordinatorTask, instruction)
+	_, err = h.Runner.StartWithContext(ctx, h.CoordinatorRepo, coordinatorTask, instruction, contextFile)
 	h.forgetSessions()
 	return err
 }

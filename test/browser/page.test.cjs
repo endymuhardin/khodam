@@ -63,7 +63,7 @@ async function start(t, prepare) {
   e.env = { ...process.env, HOME: e.home, PATH: binDir + ":" + process.env.PATH, FAKE_CLAUDE_STATE: path.join(root, "sessions.json") };
   let log = "";
   const server = spawn(path.join(binDir, "khodam"), ["serve", "-listen", "127.0.0.1:" + port, "-workspace", e.workspace, "-data", e.data,
-    "-uploads", path.join(root, "uploads"), "-uploads-keep", "1h", "-usage", path.join(root, "usage.json"), "-usage-probe", "off", "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md"), "-rules", path.join(__dirname, "..", "..", "examples", "rules.json")], { env: e.env });
+    "-uploads", path.join(root, "uploads"), "-uploads-keep", "1h", "-usage", path.join(root, "usage.json"), "-usage-probe", "off", "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md"), "-coordinator-context", path.join(root, "coordinator-context.txt"), "-rules", path.join(__dirname, "..", "..", "examples", "rules.json")], { env: e.env });
   server.stdout.on("data", (d) => { log += d; });
   server.stderr.on("data", (d) => { log += d; });
 

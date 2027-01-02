@@ -8,14 +8,20 @@
 //	contains "ASK"    the session waits on the user (blocked)
 //	contains "WORK"   the session is working
 //	contains "OLD3D"  the user's last input is dated three days ago
+//	contains "DIES"   the session's process ends at once (failed)
 //
 // A status line command given with --settings is run when the session starts
 // and after each prompt sent with --resume, the way the real runner runs it
 // after a reply, with plan usage of 23.5 and 41.2 percent on its input.
+// SessionStart hooks given with --settings are run when the conversation is
+// cleared or compacted, if their matcher names that source; what a hook
+// prints is recorded in the transcript as the real runner records it.
 //
 // Typed into an attached session:
 //
-//	/ask   the session starts waiting on the user
+//	/ask      the session starts waiting on the user
+//	/clear    a new conversation under a new session id
+//	/compact  the conversation is compacted, under the same session id
 //	/exit  the client leaves for the session browser (title "claude agents")
 //	/stop  the session ends
 package main
@@ -47,6 +53,13 @@ type session struct {
 	Pid        int    `json:"pid"`
 	// StatusLine is the session's status line command, if it has one.
 	StatusLine string `json:"statusLine,omitempty"`
+	// Hooks are the session's SessionStart hooks.
+	Hooks []hook `json:"hooks,omitempty"`
+}
+
+type hook struct {
+	Matcher string `json:"matcher"`
+	Command string `json:"command"`
 }
 
 // locked runs a change of the state file while holding a lock, since the
@@ -153,9 +166,10 @@ func main() {
 
 	case args[0] == "--bg":
 		statusLine := ""
+		var hooks []hook
 		for len(args) >= 6 && (args[3] == "--settings" || args[3] == "--model") {
 			if args[3] == "--settings" {
-				statusLine = statusLineCommand(args[4])
+				statusLine, hooks = readSettings(args[4])
 			}
 			args = append(args[:3:3], args[5:]...)
 		}
@@ -169,8 +183,11 @@ func main() {
 		id := hexString(4)
 		s := session{ID: id, SessionID: id + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(6),
 			Name: args[2], Cwd: cwd, Kind: "background", Status: "idle", State: "done", StartedAt: time.Now().UnixMilli(), Pid: os.Getpid(),
-			StatusLine: statusLine}
+			StatusLine: statusLine, Hooks: hooks}
 		instruction := args[3]
+		if strings.Contains(instruction, "DIES") {
+			s.Status, s.State = "", "failed"
+		}
 		if strings.Contains(instruction, "ASK") {
 			s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed"
 		}
@@ -253,17 +270,75 @@ func main() {
 	}
 }
 
-func statusLineCommand(settings string) string {
+func readSettings(settings string) (string, []hook) {
 	var s struct {
 		StatusLine struct {
 			Type    string `json:"type"`
 			Command string `json:"command"`
 		} `json:"statusLine"`
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
 	}
 	if err := json.Unmarshal([]byte(settings), &s); err != nil || s.StatusLine.Type != "command" || s.StatusLine.Command == "" {
 		fail("fakeclaude: --settings without a status line command: %s", settings)
 	}
-	return s.StatusLine.Command
+	var hooks []hook
+	for event, groups := range s.Hooks {
+		if event != "SessionStart" {
+			fail("fakeclaude: unsupported hook event %s", event)
+		}
+		for _, g := range groups {
+			for _, h := range g.Hooks {
+				if h.Type != "command" || h.Command == "" {
+					fail("fakeclaude: hook without a command: %s", settings)
+				}
+				hooks = append(hooks, hook{Matcher: g.Matcher, Command: h.Command})
+			}
+		}
+	}
+	return s.StatusLine.Command, hooks
+}
+
+// runHooks runs the session's SessionStart hooks whose matcher names the
+// source and records what each printed in the transcript.
+func runHooks(id, sessionID, source string) {
+	var hooks []hook
+	locked(func() {
+		for _, s := range load() {
+			if s.ID == id {
+				hooks = s.Hooks
+			}
+		}
+	})
+	for _, h := range hooks {
+		matches := false
+		for _, m := range strings.Split(h.Matcher, "|") {
+			matches = matches || m == source
+		}
+		if !matches {
+			continue
+		}
+		cmd := exec.Command("sh", "-c", h.Command)
+		cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"session_id":%q,"hook_event_name":"SessionStart","source":%q}`, sessionID, source))
+		out, err := cmd.Output()
+		if err != nil {
+			fail("fakeclaude: SessionStart hook: %v", err)
+		}
+		line, _ := json.Marshal(map[string]any{"type": "attachment", "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+			"attachment": map[string]any{"type": "hook_success", "hookName": "SessionStart:" + source, "hookEvent": "SessionStart",
+				"content": strings.TrimSpace(string(out)), "exitCode": 0, "command": h.Command}})
+		f, err := os.OpenFile(transcript(sessionID), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			fail("transcript: %v", err)
+		}
+		f.Write(append(line, '\n'))
+		f.Close()
+	}
 }
 
 func runStatusLine(command string) {
@@ -313,7 +388,11 @@ func attach(id string) {
 			// id; the short id stays.
 			sessionID = id + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(2) + "-" + hexString(6)
 			update(id, func(s *session) { s.SessionID = sessionID })
+			runHooks(id, sessionID, "clear")
 			fmt.Print("cleared\r\n> ")
+		case "/compact":
+			runHooks(id, sessionID, "compact")
+			fmt.Print("compacted\r\n> ")
 		case "/ask":
 			update(id, func(s *session) { s.Status, s.State, s.WaitingFor = "waiting", "blocked", "input needed" })
 			fmt.Print("Which one?\r\n> ")

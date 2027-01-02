@@ -116,7 +116,8 @@ func start(t *testing.T, prepare func(e *env)) *env {
 
 	var log bytes.Buffer
 	cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", addr, "-workspace", e.workspace, "-data", e.data,
-		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-usage-probe", e.usageProbe, "-coordinator-repo", "notes", "-coordinator-instructions", instructions, "-rules", rulesFile)
+		"-uploads", filepath.Join(root, "uploads"), "-uploads-keep", e.uploadsKeep, "-usage", filepath.Join(root, "usage.json"), "-usage-probe", e.usageProbe, "-coordinator-repo", "notes", "-coordinator-instructions", instructions,
+		"-coordinator-context", filepath.Join(root, "coordinator-context.txt"), "-rules", rulesFile)
 	cmd.Env = e.environ
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -749,6 +750,146 @@ func TestClearedSessionStillServesItsItem(t *testing.T) {
 	}
 }
 
+// The coordinator's first message is gone once its conversation is cleared
+// or compacted; its session is given the same text again each time.
+func TestCoordinatorIsToldTheCommandAgainAfterClearAndCompaction(t *testing.T) {
+	e := start(t, nil)
+	told := "Read " + filepath.Join(e.root, "coordinator.md") + " and follow it. The harness command for this run is: " +
+		filepath.Join(binDir, "khodam") + " -url " + e.base
+	if !strings.Contains(e.transcripts(), `"content":"You are the coordinator of the khodam work harness. `+told) {
+		t.Fatalf("the first message does not carry the command:\n%s", e.transcripts())
+	}
+	// The command that was given works as given.
+	if out, err := exec.Command(filepath.Join(binDir, "khodam"), "-url", e.base, "board").CombinedOutput(); err != nil {
+		t.Fatalf("board with the command given: %v\n%s", err, out)
+	}
+	given := func(source string) int {
+		n := 0
+		for _, line := range strings.Split(e.transcripts(), "\n") {
+			if strings.Contains(line, `"hookName":"SessionStart:`+source+`"`) && strings.Contains(line, told) {
+				n++
+			}
+		}
+		return n
+	}
+
+	id := e.board()["coordinator"].(m)["id"].(string)
+	conn, ctx := e.attach(id)
+	readUntil(t, ctx, conn, "FAKE SESSION notes:coordinator")
+	conn.Write(ctx, websocket.MessageBinary, []byte("/clear\r"))
+	readUntil(t, ctx, conn, "cleared")
+	if given("clear") != 1 {
+		t.Fatalf("after /clear the new conversation was not given the command:\n%s", e.transcripts())
+	}
+	conn.Write(ctx, websocket.MessageBinary, []byte("/compact\r"))
+	readUntil(t, ctx, conn, "compacted")
+	if given("compact") != 1 {
+		t.Fatalf("after compaction the conversation was not given the command:\n%s", e.transcripts())
+	}
+
+	// Without the file the session is told that there is no command; none is guessed.
+	if err := os.Remove(filepath.Join(e.root, "coordinator-context.txt")); err != nil {
+		t.Fatal(err)
+	}
+	conn.Write(ctx, websocket.MessageBinary, []byte("/clear\r"))
+	readUntil(t, ctx, conn, "cleared")
+	all := e.transcripts()
+	if given("clear") != 1 || !strings.Contains(all, "the harness command for this run cannot be determined") ||
+		!strings.Contains(all, "coordinator-context.txt: no such file") || !strings.Contains(all, "Do not guess a path or a port") {
+		t.Fatalf("without the context file:\n%s", all)
+	}
+
+	// A worker is not the coordinator and is given nothing.
+	e.mustPost("/api/items", item("alpha", "chat", "light"))
+	worker := find(rows(e.board(), "items"), "id", "alpha-chat")["worker"].(m)
+	hooks := strings.Count(all, `"hookEvent":"SessionStart"`)
+	wconn, wctx := e.attach(worker["id"].(string))
+	readUntil(t, wctx, wconn, "FAKE SESSION alpha:chat")
+	wconn.Write(wctx, websocket.MessageBinary, []byte("/clear\r"))
+	readUntil(t, wctx, wconn, "cleared")
+	if n := strings.Count(e.transcripts(), `"hookEvent":"SessionStart"`); n != hooks {
+		t.Fatalf("a worker's /clear ran %d hooks", n-hooks)
+	}
+}
+
+func TestStartReportsTheWorkerAndActivatesAnItemThatIsSetAside(t *testing.T) {
+	e := start(t, nil)
+	events := func(id string) string {
+		var types []string
+		_, out := e.do("GET", "/api/items/"+id, e.base, nil)
+		var d struct {
+			Log []struct{ Type, Reason string }
+		}
+		if err := json.Unmarshal(out, &d); err != nil {
+			t.Fatalf("detail of %s: %v\n%s", id, err, out)
+		}
+		for _, ev := range d.Log {
+			types = append(types, ev.Type)
+		}
+		return strings.Join(types, " ")
+	}
+	state := func(id string) any { return find(rows(e.board(), "items"), "id", id)["state"] }
+
+	// A parked item: one call activates it, starts the worker and says so.
+	e.mustPost("/api/items", with(item("alpha", "chat", "light"), m{"state": "parked", "instruction": ""}))
+	out, err := e.cli("item", "start", "alpha-chat", "-instruction", "continue")
+	var got m
+	if err != nil || json.Unmarshal([]byte(out), &got) != nil {
+		t.Fatalf("start of a parked item: %v\n%s", err, out)
+	}
+	worker, _ := got["worker"].(m)
+	onBoard := find(rows(e.board(), "items"), "id", "alpha-chat")["worker"].(m)
+	if got["state"] != "active" || worker["running"] != true || worker["id"] == "" || worker["id"] != onBoard["id"] || worker["sessionId"] != onBoard["sessionId"] {
+		t.Fatalf("start result = %s\nboard worker = %v", out, onBoard)
+	}
+	if ev := events("alpha-chat"); ev != "created activated worker-started" {
+		t.Fatalf("log = %q", ev)
+	}
+
+	// A waiting item is activated the same way and no longer waits.
+	e.mustPost("/api/items", with(item("group/beta", "sync", "light"), m{"state": "waiting", "waitingOn": "the vendor", "instruction": ""}))
+	if out, err := e.cli("item", "start", "beta-sync", "-instruction", "continue"); err != nil {
+		t.Fatalf("start of a waiting item: %v\n%s", err, out)
+	}
+	if row := find(rows(e.board(), "items"), "id", "beta-sync"); row["state"] != "active" || row["waiting"] != nil || row["worker"] == nil {
+		t.Fatalf("waiting item after start = %v", row)
+	}
+
+	// A worker that does not come up is an error and leaves the item as it was.
+	e.mustPost("/api/items", with(item("alpha", "report", "light"), m{"state": "parked", "instruction": ""}))
+	if out, err := e.cli("item", "start", "alpha-report", "-instruction", "DIES"); err == nil || !strings.Contains(out, "was started but is not running") || !strings.Contains(out, `state "failed"`) {
+		t.Fatalf("worker that ended at once: %v\n%s", err, out)
+	}
+	if state("alpha-report") != "parked" || events("alpha-report") != "created" {
+		t.Fatalf("after a failed start: state %v, log %q", state("alpha-report"), events("alpha-report"))
+	}
+	if out, err := e.cli("item", "start", "alpha-report", "-instruction", "-x"); err == nil || !strings.Contains(out, "must not start with a hyphen") || state("alpha-report") != "parked" {
+		t.Fatalf("refused instruction: %v\n%s", err, out)
+	}
+
+	// Activation at the load limit asks for the reason first and starts nothing.
+	for _, task := range []string{"a", "b"} {
+		e.mustPost("/api/items", with(item("alpha", task, "heavy"), m{"instruction": ""}))
+	}
+	e.mustPost("/api/items", with(item("alpha", "last", "heavy"), m{"state": "parked", "instruction": ""}))
+	if out, err := e.cli("item", "start", "alpha-last", "-instruction", "go"); err == nil || !strings.Contains(out, "a reason is required (pass -reason)") {
+		t.Fatalf("start at the limit without a reason: %v\n%s", err, out)
+	}
+	if row := find(rows(e.board(), "items"), "id", "alpha-last"); row["state"] != "parked" || row["worker"] != nil {
+		t.Fatalf("nothing should have started: %v", row)
+	}
+	if out, err := e.cli("item", "start", "alpha-last", "-instruction", "go", "-reason", "the date moved"); err != nil {
+		t.Fatalf("start at the limit with a reason: %v\n%s", err, out)
+	}
+	if row := find(rows(e.board(), "items"), "id", "alpha-last"); row["state"] != "active" || row["worker"] == nil {
+		t.Fatalf("after the reason: %v", row)
+	}
+	log, _ := os.ReadFile(filepath.Join(e.data, "log", "priority.jsonl"))
+	if !strings.Contains(string(log), "the date moved") {
+		t.Fatalf("priority log lacks the reason:\n%s", log)
+	}
+}
+
 func TestSessionStartedByHandIsUntrackedUntilAdopted(t *testing.T) {
 	e := start(t, nil)
 	e.claude(filepath.Join(e.workspace, "alpha"), "--bg", "--name", "side quest", "look around")
@@ -1343,7 +1484,8 @@ func TestServerRefusesToStartWithoutItsSettings(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "c.md"), []byte("x"), 0o644)
 	os.WriteFile(filepath.Join(root, "rules.json"), []byte(exampleRules(t)), 0o644)
 	full := map[string]string{"-listen": "127.0.0.1:0", "-workspace": filepath.Join(root, "ws"), "-data": filepath.Join(root, "ws", "notes"),
-		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-usage-probe": "off", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md"), "-rules": filepath.Join(root, "rules.json")}
+		"-uploads": filepath.Join(root, "up"), "-uploads-keep": "1h", "-usage": filepath.Join(root, "usage.json"), "-usage-probe": "off", "-coordinator-repo": "notes", "-coordinator-instructions": filepath.Join(root, "c.md"),
+		"-coordinator-context": filepath.Join(root, "context.txt"), "-rules": filepath.Join(root, "rules.json")}
 	try := func(change func(map[string]string)) string {
 		args := []string{"serve"}
 		set := map[string]string{}
@@ -1437,7 +1579,7 @@ func TestAnIncompleteOrInvalidRulesFileStopsTheStart(t *testing.T) {
 		cmd := exec.Command(filepath.Join(binDir, "khodam"), "serve", "-listen", "127.0.0.1:0", "-workspace", filepath.Join(root, "ws"),
 			"-data", filepath.Join(root, "ws", "notes"), "-uploads", filepath.Join(root, "up"), "-uploads-keep", "1h",
 			"-usage", filepath.Join(root, "usage.json"), "-usage-probe", "off", "-coordinator-repo", "notes",
-			"-coordinator-instructions", filepath.Join(root, "c.md"), "-rules", rulesFile)
+			"-coordinator-instructions", filepath.Join(root, "c.md"), "-coordinator-context", filepath.Join(root, "context.txt"), "-rules", rulesFile)
 		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
 		done := make(chan []byte, 1)
 		go func() { out, _ := cmd.CombinedOutput(); done <- out }()

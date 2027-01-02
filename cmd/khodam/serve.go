@@ -45,6 +45,7 @@ func serve(args []string) error {
 	usageProbe := fs.String("usage-probe", "", "how often a small session takes a one-word turn to refresh the plan usage, e.g. 10m, or off (required)")
 	coordinatorRepo := fs.String("coordinator-repo", "", "repository the coordinator session lives in, relative to the workspace (required)")
 	coordinatorFile := fs.String("coordinator-instructions", "", "file with the coordinator's instructions (required)")
+	contextFile := fs.String("coordinator-context", "", "file, in an existing directory outside any repository, to which the server writes what the coordinator is told at its start; the coordinator is given it again after /clear and compaction (required)")
 	rulesFile := fs.String("rules", "", "file with the load limit, weights, late hour, fade times and item values (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -119,6 +120,14 @@ func serve(args []string) error {
 	if _, err := os.Stat(instructions); err != nil {
 		return fmt.Errorf("-coordinator-instructions: %w", err)
 	}
+	if *contextFile == "" {
+		return errors.New("-coordinator-context is required")
+	}
+	contextDir, err := existingDir("coordinator-context", filepath.Dir(*contextFile))
+	if err != nil {
+		return fmt.Errorf("the directory of %w", err)
+	}
+	contextPath := filepath.Join(contextDir, filepath.Base(*contextFile))
 	if *rulesFile == "" {
 		return errors.New("-rules is required")
 	}
@@ -182,13 +191,20 @@ func serve(args []string) error {
 	url := "http://" + *listen
 	slog.Info("listening", "url", url, "claude", bin, "data", dataDir)
 
+	// The coordinator loses its first message when its conversation is
+	// cleared or compacted; the file is where its session reads it again.
+	// Written once the address is held, so that a start refused for a busy
+	// address leaves the running server's file alone.
+	told := fmt.Sprintf("You are the coordinator of the khodam work harness. Read %s and follow it. "+
+		"The harness command for this run is: %s -url %s", instructions, self, url)
+	if err := os.WriteFile(contextPath, []byte(told+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write -coordinator-context: %w", err)
+	}
+
 	go func() {
-		first := fmt.Sprintf("You are the coordinator of the khodam work harness. Read %s and follow it. "+
-			"The harness command for this run is: %s -url %s  Reply with one line saying you are ready, then wait.",
-			instructions, self, url)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := h.EnsureCoordinator(ctx, first); err != nil {
+		if err := h.EnsureCoordinator(ctx, told+"  Reply with one line saying you are ready, then wait.", contextPath); err != nil {
 			slog.Error("start coordinator", "error", err)
 		}
 	}()
