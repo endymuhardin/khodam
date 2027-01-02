@@ -185,7 +185,7 @@ func (s Server) itemAction(w http.ResponseWriter, r *http.Request) {
 	case "note":
 		it, err = s.Harness.Note(id, req.Text)
 	case "start":
-		it, err = s.Harness.StartWorker(r.Context(), id, req.Instruction)
+		it, err = s.Harness.StartWorker(r.Context(), id, req.Instruction, req.Reason)
 	case "send":
 		it, err = s.Harness.Send(r.Context(), id, req.Instruction)
 	case "sent":

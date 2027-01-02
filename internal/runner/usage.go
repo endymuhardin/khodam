@@ -28,14 +28,45 @@ type Usage struct {
 	ReportedAt int64 `json:"reportedAt"`
 }
 
-// statusLineSettings is the --settings value that makes a session report its
-// plan usage: the runner gives usage figures only to a status line command.
-func (c Claude) statusLineSettings() (string, error) {
+// settings is the --settings value of a started session. Its status line
+// command makes the session report the plan usage: the runner gives usage
+// figures only to a status line command. With a context file, a hook gives
+// the session that file's text again whenever its conversation is cleared or
+// compacted, which is when what it was told at the start is lost.
+func (c Claude) settings(contextFile string) (string, error) {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 	settings := map[string]any{"statusLine": map[string]string{
 		"type": "command", "command": quote(c.Self) + " statusline -out " + quote(c.UsageFile)}}
+	if contextFile != "" {
+		settings["hooks"] = map[string]any{"SessionStart": []any{map[string]any{
+			"matcher": "clear|compact",
+			"hooks": []any{map[string]string{
+				"type": "command", "command": quote(c.Self) + " coordinator-context -file " + quote(contextFile)}}}}}
+	}
 	data, err := json.Marshal(settings)
 	return string(data), err
+}
+
+// ContextUnknown is what a session is told when the text it should be given
+// again cannot be read. It goes where the text would: the session must learn
+// that it has no command, and not look for one.
+func ContextUnknown(err error) string {
+	return fmt.Sprintf("You are the coordinator of the khodam work harness, but your instructions and the harness command "+
+		"for this run cannot be determined: %v. Do not guess a path or a port and do not search for them. "+
+		"Tell the user this error and wait.", err)
+}
+
+// Context returns the text of a context file. An empty file is an error.
+func Context(file string) (string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return "", fmt.Errorf("%s is empty", file)
+	}
+	return text, nil
 }
 
 // RecordUsage reads what the runner passes to a status line command and, when

@@ -58,6 +58,7 @@ make build
   -data /path/inside/a/git/repo -uploads /path/to/existing/dir \
   -uploads-keep 24h -usage /path/to/existing/dir/usage.json -usage-probe 10m \
   -coordinator-repo <repo> -coordinator-instructions /path/to/file.md \
+  -coordinator-context /path/to/existing/dir/coordinator-context.txt \
   -rules /path/to/rules.json
 ```
 
@@ -98,6 +99,17 @@ Every setting is required; there are no defaults.
   coordinator session `<repo>:coordinator` runs.
 - `-coordinator-instructions`: file the coordinator is told to read when it
   is first started. `examples/coordinator.md` is a starting point.
+- `-coordinator-context`: file in an existing directory outside any
+  repository. At each start the server writes there what the coordinator's
+  first message says: the instructions file and the `khodam` command with
+  this run's address. The first message is lost when the coordinator's
+  conversation is cleared (`/clear`) or compacted, so its session is
+  started with a `SessionStart` hook, `khodam coordinator-context -file
+  <file>`, that Claude Code runs at those two moments and whose output it
+  adds to the conversation. A file that cannot be read gives the
+  coordinator an error that says so in place of the command. A coordinator
+  session started before this setting has no hook; stop and remove it
+  (`claude stop`, `claude rm`) and start the server again to replace it.
 - `-rules`: JSON file with the figures the harness judges by, as in
   `examples/rules.json`. Every field is required and an unknown field is an
   error.
@@ -168,6 +180,13 @@ for the shortest length and lighter up to the longest, hard and soft due
 dates as marks, and per month the load if every item planned there were
 active. An item that is not active starts no earlier than the current
 month.
+
+`item start ID -instruction "..."` starts the worker of an existing item and
+prints the item with the worker under `worker`: its short id, session id
+and `running`. A worker that is not running once started is an error. A
+parked or waiting item is activated first, under the rules of
+`item activate`: at the load limit the call asks for `-reason` and starts
+nothing. When the worker does not start, the item stays as it was.
 
 `item send` relays an instruction to the item's running worker. The server
 runs `claude --resume <session> "<text>"` in a pseudo-terminal, which hands

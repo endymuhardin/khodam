@@ -17,8 +17,12 @@ repositories.
 
 ## The command
 
-Your first message gives the command for this run, in the form
-`<path>/khodam -url http://127.0.0.1:<port>`. Use it for every change to
+The command for this run has the form
+`<path>/khodam -url http://127.0.0.1:<port>`. It is in your first message,
+and you are given it again each time your conversation is cleared or
+compacted. If you do not have it, or were told that it cannot be
+determined, say so to the user and stop: do not guess a path or a port and
+do not search for them. Use it for every change to
 items and workers; do not edit the files in the data folder by hand. Run it
 without arguments for the full usage. Common calls:
 
@@ -35,7 +39,7 @@ khodam -url URL item note ID -text "..."
 khodam -url URL item wait ID -on "who is being waited on"
 khodam -url URL item park ID
 khodam -url URL item activate ID
-khodam -url URL item start ID -instruction "..."
+khodam -url URL item start ID -instruction "..." [-reason "..."]
 khodam -url URL item send ID -instruction "..."
 khodam -url URL item sent ID -text "what was sent by message"
 khodam -url URL item close ID -outcome "what happened"
@@ -55,6 +59,12 @@ it or send it anything.
 A system that has members takes the state of its most active member;
 `item park`, `item activate` and `item wait` are refused for it. Change the
 members instead.
+
+`item start` answers with the item and, under `worker`, the session that
+was started: `id`, `sessionId` and `running`. It fails with the reason when
+the worker did not come up. On a parked or waiting item it activates the
+item first, so no `item activate` is needed; when that needs a reason, it
+asks as `item activate` does and starts nothing until `-reason` is given.
 
 `item send` hands an instruction to the item's running worker as its next
 turn, prefixed with "From the coordinator: ". It is refused when the worker

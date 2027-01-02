@@ -169,7 +169,17 @@ func (c Claude) RepoOf(cwd string) string {
 // Start begins a background session in a repository. The worker is named
 // "<repository folder>:<task>". It returns the new session.
 func (c Claude) Start(ctx context.Context, repo, task, instruction string) (Session, error) {
-	return c.startWith(ctx, repo, task, instruction)
+	return c.startWith(ctx, repo, task, instruction, "")
+}
+
+// StartWithContext starts a session like Start does. The session is given
+// the text of the context file again each time its conversation is cleared
+// or compacted. The file is read at that moment, not now.
+func (c Claude) StartWithContext(ctx context.Context, repo, task, instruction, contextFile string) (Session, error) {
+	if contextFile == "" {
+		return Session{}, fmt.Errorf("a context file is required")
+	}
+	return c.startWith(ctx, repo, task, instruction, contextFile)
 }
 
 // ProbeModel is the model of a session that exists only to take a
@@ -178,11 +188,11 @@ const ProbeModel = "haiku"
 
 // StartProbe starts a session like Start does, on the small model.
 func (c Claude) StartProbe(ctx context.Context, repo, task, instruction string) (Session, error) {
-	return c.startWith(ctx, repo, task, instruction, "--model", ProbeModel)
+	return c.startWith(ctx, repo, task, instruction, "", "--model", ProbeModel)
 }
 
-func (c Claude) startWith(ctx context.Context, repo, task, instruction string, options ...string) (Session, error) {
-	id, err := c.start(ctx, repo, task, instruction, options...)
+func (c Claude) startWith(ctx context.Context, repo, task, instruction, contextFile string, options ...string) (Session, error) {
+	id, err := c.start(ctx, repo, task, instruction, contextFile, options...)
 	if err != nil {
 		return Session{}, err
 	}
@@ -198,7 +208,7 @@ func (c Claude) startWith(ctx context.Context, repo, task, instruction string, o
 	return Session{}, fmt.Errorf("session %s was started but is not listed", id)
 }
 
-func (c Claude) start(ctx context.Context, repo, task, instruction string, options ...string) (string, error) {
+func (c Claude) start(ctx context.Context, repo, task, instruction, contextFile string, options ...string) (string, error) {
 	if !taskPattern.MatchString(task) {
 		return "", fmt.Errorf("invalid task %q: lowercase letters, digits and hyphens only", task)
 	}
@@ -226,7 +236,7 @@ func (c Claude) start(ctx context.Context, repo, task, instruction string, optio
 			return "", fmt.Errorf("a worker named %q is already running (%s)", name, s.ID)
 		}
 	}
-	settings, err := c.statusLineSettings()
+	settings, err := c.settings(contextFile)
 	if err != nil {
 		return "", err
 	}

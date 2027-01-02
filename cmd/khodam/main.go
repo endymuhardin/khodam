@@ -13,7 +13,7 @@ import (
 )
 
 const usage = `usage:
-  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -usage-probe DURATION|off -coordinator-repo REPO -coordinator-instructions FILE -rules FILE
+  khodam serve -listen 127.0.0.1:PORT -workspace DIR -data DIR -uploads DIR -uploads-keep DURATION -usage FILE -usage-probe DURATION|off -coordinator-repo REPO -coordinator-instructions FILE -coordinator-context FILE -rules FILE
   khodam -url http://127.0.0.1:PORT board
   khodam -url URL item show ID
   khodam -url URL item create -title T -value V [-weight heavy|light] [-kind item|system] -state active|waiting|parked
@@ -27,13 +27,15 @@ const usage = `usage:
   khodam -url URL item wait ID -on WHO
   khodam -url URL item close ID -outcome TEXT
   khodam -url URL item note ID -text TEXT
-  khodam -url URL item start ID -instruction TEXT
+  khodam -url URL item start ID -instruction TEXT [-reason TEXT]
+                              (activates a parked or waiting item first; the result carries the worker, with its id and "running")
   khodam -url URL item send ID -instruction TEXT    (hands it to the item's running worker as its next turn)
   khodam -url URL item sent ID -text TEXT           (logs an instruction already delivered by a session message)
   khodam -url URL session stop ID
   khodam -url URL undo HASH
   khodam -url URL usage refresh    (gives the usage probe a turn now and prints the plan usage it reports)
   khodam statusline -out FILE    (status line command of started sessions: records the plan usage it is given)
+  khodam coordinator-context -file FILE    (hook of the coordinator's session: prints what the server wrote to FILE at its start)
 `
 
 func main() {
@@ -46,6 +48,8 @@ func main() {
 		err = serve(os.Args[2:])
 	} else if os.Args[1] == "statusline" {
 		err = statusLine(os.Args[2:])
+	} else if os.Args[1] == "coordinator-context" {
+		err = coordinatorContext(os.Args[2:])
 	} else {
 		err = client(os.Args[1:])
 	}
@@ -68,6 +72,28 @@ func statusLine(args []string) error {
 	text, err := runner.RecordUsage(os.Stdin, *out, time.Now())
 	if err != nil {
 		return err
+	}
+	fmt.Println(text)
+	return nil
+}
+
+// coordinatorContext is run by Claude Code in the coordinator's session when
+// its conversation has been cleared or compacted. What it prints is added to
+// the new conversation. A file that cannot be read is reported the same way
+// and with a zero exit status: the runner passes on the output of a hook
+// that succeeded, and the session has to see the error.
+func coordinatorContext(args []string) error {
+	fs := flag.NewFlagSet("coordinator-context", flag.ContinueOnError)
+	file := fs.String("file", "", "file the server wrote at its start (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *file == "" {
+		return errors.New("-file is required")
+	}
+	text, err := runner.Context(*file)
+	if err != nil {
+		text = runner.ContextUnknown(err)
 	}
 	fmt.Println(text)
 	return nil

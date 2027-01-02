@@ -68,7 +68,7 @@ async function main() {
   let log = "";
   const server = spawn(path.join(binDir, "khodam"), ["serve", "-listen", "127.0.0.1:" + port, "-workspace", workspace, "-data", data,
     "-uploads", path.join(root, "uploads"), "-uploads-keep", "1h", "-usage", path.join(root, "usage.json"), "-usage-probe", "off",
-    "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md"),
+    "-coordinator-repo", "notes", "-coordinator-instructions", path.join(root, "coordinator.md"), "-coordinator-context", path.join(root, "coordinator-context.txt"),
     "-rules", path.join(repoRoot, "examples", "rules.json")], { env });
   server.stdout.on("data", (d) => { log += d; });
   server.stderr.on("data", (d) => { log += d; });
